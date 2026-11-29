@@ -1,7 +1,7 @@
 use crate::cache::LyricsCache;
 use crate::config::{PluginConfig, ProviderEntry, ProviderMode};
 use crate::format::ttml;
-use crate::providers::{self, ExtraTrackInfo, LyricsProvider, ProviderError, ProviderLyrics};
+use crate::providers::{self, LyricsProvider, ProviderError, ProviderLyrics};
 use crate::types::{Lyrics, LyricsKind};
 use extism_pdk::{info, warn};
 use nd_pdk::host::cache;
@@ -23,15 +23,9 @@ pub enum Outcome {
     ProviderError,
 }
 
-pub fn run(
-    track: &TrackInfo,
-    extra: &ExtraTrackInfo,
-    cfg: &PluginConfig,
-    cache: Option<&LyricsCache>,
-) -> Outcome {
+pub fn run(track: &TrackInfo, cfg: &PluginConfig, cache: Option<&LyricsCache>) -> Outcome {
     Search {
         track,
-        extra,
         cfg,
         negative_cache: cache.filter(|_| cfg.enable_negative_cache),
         provider_failed: Cell::new(false),
@@ -41,7 +35,6 @@ pub fn run(
 
 struct Search<'a> {
     track: &'a TrackInfo,
-    extra: &'a ExtraTrackInfo,
     cfg: &'a PluginConfig,
     negative_cache: Option<&'a LyricsCache<'a>>,
     provider_failed: Cell<bool>,
@@ -145,7 +138,7 @@ impl Search<'_> {
         }
 
         info!("trying provider '{label}'");
-        match provider.fetch_lyrics(self.track, self.extra, self.cfg) {
+        match provider.fetch_lyrics(self.track, self.cfg) {
             Ok(Some(fetched)) if !self.cfg.accepts(&fetched.lyrics) => {
                 let kind = fetched.lyrics.kind().slug();
                 info!("provider '{label}' returned unwanted {kind} lyrics, skipping");

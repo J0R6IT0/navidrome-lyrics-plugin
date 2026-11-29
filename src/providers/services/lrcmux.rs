@@ -1,4 +1,3 @@
-use crate::providers::ExtraTrackInfo;
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
@@ -81,16 +80,12 @@ impl Lrcmux {
         })
     }
 
-    fn get(
-        &self,
-        track: &TrackInfo,
-        extra: &ExtraTrackInfo,
-    ) -> ProviderResult<Option<JsonResponse>> {
+    fn get(&self, track: &TrackInfo) -> ProviderResult<Option<JsonResponse>> {
         let Some(sources) = &self.sources else {
             return Ok(None);
         };
 
-        if let Some(isrc) = extra.isrc.as_deref() {
+        if let Some(isrc) = track.isrc() {
             let response = Http::get(format!("{}/get", self.base_url))
                 .param("isrc", isrc)
                 .param("duration", track.duration().as_secs().to_string())
@@ -143,14 +138,13 @@ impl LyricsProvider for Lrcmux {
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
-        extra: &ExtraTrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
         if !track.has_artist() {
             return Err(ProviderError::other("track has no artist"));
         }
 
-        let Some(response) = self.get(track, extra)? else {
+        let Some(response) = self.get(track)? else {
             return Ok(None);
         };
 

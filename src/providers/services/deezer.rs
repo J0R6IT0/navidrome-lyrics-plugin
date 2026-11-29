@@ -5,9 +5,7 @@ use crate::config::{PluginConfig, ProviderParams};
 use crate::ext::TrackInfoExt;
 use crate::format::{elrc, lrc};
 use crate::providers::http::Http;
-use crate::providers::{
-    ExtraTrackInfo, LyricsProvider, ProviderError, ProviderLyrics, ProviderResult,
-};
+use crate::providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult};
 use crate::types::{Lyrics, LyricsKind, Word};
 use extism_pdk::info;
 use nd_pdk::{host::cache, lyrics::TrackInfo};
@@ -310,7 +308,6 @@ impl LyricsProvider for Deezer {
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
-        extra: &ExtraTrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
         if !track.has_artist() {
@@ -323,7 +320,7 @@ impl LyricsProvider for Deezer {
             track.title
         );
 
-        let song_id = if let Some(isrc) = extra.isrc.as_deref()
+        let song_id = if let Some(isrc) = track.isrc()
             && let Some(result) = self.by_isrc(isrc)?.filter(|t| {
                 track.matches_duration(Duration::from_secs(t.duration), cfg.duration_tolerance)
             }) {

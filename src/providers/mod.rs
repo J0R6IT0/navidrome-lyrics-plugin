@@ -39,7 +39,6 @@ pub trait LyricsProvider {
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
-        extra: &ExtraTrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>>;
 
@@ -54,12 +53,6 @@ pub trait LyricsProvider {
 pub struct ProviderLyrics {
     pub lyrics: Lyrics,
     pub tracks: Vec<LyricsTrack>,
-}
-
-/// Extra track info obtained via matcher.
-#[derive(Default)]
-pub struct ExtraTrackInfo {
-    pub isrc: Option<String>,
 }
 
 impl ProviderLyrics {

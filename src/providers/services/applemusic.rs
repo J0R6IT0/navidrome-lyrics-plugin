@@ -1,4 +1,3 @@
-use crate::providers::{ExtraTrackInfo, TrackInfo};
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
@@ -6,7 +5,7 @@ use crate::{
     types::{Lyrics, LyricsKind},
 };
 use extism_pdk::info;
-use nd_pdk::host::cache;
+use nd_pdk::{host::cache, lyrics::TrackInfo};
 use regex::Regex;
 use serde::Deserialize;
 use std::{collections::HashMap, time::Duration};
@@ -281,7 +280,6 @@ impl LyricsProvider for AppleMusic {
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
-        extra: &ExtraTrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
         if !track.has_artist() {
@@ -309,9 +307,8 @@ impl LyricsProvider for AppleMusic {
 
             let storefront = self.resolve_storefront(&session)?;
 
-            let songs = extra
-                .isrc
-                .as_deref()
+            let songs = track
+                .isrc()
                 .map(|isrc| self.by_isrc(&session, &storefront, isrc))
                 .transpose()?
                 .flatten()

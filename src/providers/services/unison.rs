@@ -1,4 +1,3 @@
-use crate::providers::ExtraTrackInfo;
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
@@ -74,7 +73,6 @@ impl LyricsProvider for Unison {
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
-        extra: &ExtraTrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
         let mut request = Http::get(format!("{BASE_URL}/lyrics"))
@@ -82,7 +80,7 @@ impl LyricsProvider for Unison {
             .param("artist", track.all_artists(", "))
             .param("duration", track.duration.to_string());
 
-        if let Some(isrc) = extra.isrc.as_deref() {
+        if let Some(isrc) = track.isrc() {
             request = request.param("isrc", isrc);
         }
 

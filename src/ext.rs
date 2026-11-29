@@ -1,5 +1,11 @@
+use extism_pdk::warn;
+use nd_pdk::host::matcher::{self, MatchOptions};
 use nd_pdk::lyrics::TrackInfo;
+use nd_pdk::types::SongRef;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static ISRC: OnceLock<Option<String>> = OnceLock::new();
 
 pub trait TrackInfoExt {
     fn label(&self) -> String;
@@ -10,6 +16,7 @@ pub trait TrackInfoExt {
     fn clean_title(&self) -> String;
     fn matches_duration(&self, other: Duration, tolerance: Duration) -> bool;
     fn matches_album(&self, other: &str) -> bool;
+    fn isrc(&self) -> Option<&str>;
 }
 
 impl TrackInfoExt for TrackInfo {
@@ -63,6 +70,48 @@ impl TrackInfoExt for TrackInfo {
     fn matches_album(&self, other: &str) -> bool {
         albums_match(&self.album, other)
     }
+
+    fn isrc(&self) -> Option<&str> {
+        ISRC.get_or_init(|| lookup_isrc(self)).as_deref()
+    }
+}
+
+fn lookup_isrc(track: &TrackInfo) -> Option<String> {
+    let song = SongRef {
+        id: track.id.clone(),
+        ..Default::default()
+    };
+
+    match matcher::match_songs(vec![song], MatchOptions::default()) {
+        Ok(matches) => matches
+            .into_iter()
+            .next()
+            .flatten()?
+            .tags
+            .get("isrc")?
+            .iter()
+            .find_map(|isrc| normalize_isrc(isrc)),
+        Err(err) => {
+            warn!("failed to look up the ISRC for '{}': {err}", track.label());
+            None
+        }
+    }
+}
+
+fn normalize_isrc(raw: &str) -> Option<String> {
+    let isrc: String = raw
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    let bytes = isrc.as_bytes();
+    let valid = bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit);
+
+    valid.then_some(isrc)
 }
 
 pub fn track_label(id: &str, artist: &str, title: &str) -> String {
@@ -502,5 +551,28 @@ mod tests {
     fn empty_albums_never_match() {
         check_album_match("", "Born to Run", false);
         check_album_match("", "", false);
+    }
+
+    #[track_caller]
+    fn check_isrc(raw: &str, expected: Option<&str>) {
+        assert_eq!(normalize_isrc(raw).as_deref(), expected);
+    }
+
+    #[test]
+    fn isrcs_are_normalized() {
+        check_isrc("USRC17607839", Some("USRC17607839"));
+        check_isrc("US-RC1-76-07839", Some("USRC17607839"));
+        check_isrc(" us-rc1-76-07839 ", Some("USRC17607839"));
+        check_isrc("GB 2LD 06 00001", Some("GB2LD0600001"));
+    }
+
+    #[test]
+    fn invalid_isrcs_are_rejected() {
+        check_isrc("", None);
+        check_isrc("USRC1760783", None);
+        check_isrc("USRC176078390", None);
+        check_isrc("1SRC17607839", None);
+        check_isrc("USRC1760783X", None);
+        check_isrc("US-RC!-76-07839", None);
     }
 }

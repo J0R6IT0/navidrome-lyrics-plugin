@@ -56,7 +56,7 @@ fn fetch_from_providers(
     let reason = match fetch::run(track, cfg, cache) {
         Outcome::Found(lyrics) => return Ok(lyrics),
         Outcome::NotFound => "no lyrics found from any provider",
-        Outcome::ProviderError => "all providers errored while fetching lyrics",
+        Outcome::ProviderError => "no lyrics found and some providers failed",
     };
     Err(LyricsError::new(format!(
         "{reason} for '{}'",

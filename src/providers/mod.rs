@@ -1,84 +1,36 @@
 use crate::{
-    config::PluginConfig,
-    providers::{
-        error::ProviderResult,
-        services::{
-            AppleMusic, Deezer, Genie, KuGou, LrcRed, Lrclib, Lrcmux, LyricsOvh, NetEase, QQMusic,
-            Stixoi, Unison,
-        },
-    },
+    config::{PluginConfig, ProviderEntry},
     types::{Lyrics, LyricsKind, LyricsTrack, TrackKind},
 };
 use nd_pdk::lyrics::TrackInfo;
+use services::{
+    AppleMusic, Deezer, Genie, KuGou, LrcRed, Lrclib, Lrcmux, LyricsOvh, NetEase, QQMusic, Stixoi,
+    Unison,
+};
 
-pub mod error;
+mod error;
 mod http;
-mod registry;
 mod services;
 
-pub use registry::ProviderRegistry;
+pub use error::{ProviderError, ProviderResult};
 
-const USER_AGENT: &str = concat!(
-    "navidrome-lyrics-plugin/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/J0R6IT0/navidrome-lyrics-plugin)"
-);
-
-const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:150.0) Gecko/20100101 Firefox/150.0";
-
-pub fn register_providers(registry: &mut ProviderRegistry) {
-    registry.register("lrclib", Lrclib::create);
-    registry.register("lyrics.ovh", LyricsOvh::create);
-    registry.register("lrcmux", Lrcmux::create);
-    registry.register("kugou", KuGou::create);
-    registry.register("netease", NetEase::create);
-    registry.register("qqmusic", QQMusic::create);
-    registry.register("applemusic", AppleMusic::create);
-    registry.register("stixoi", Stixoi::create);
-    registry.register("genie", Genie::create);
-    registry.register("lrc.red", LrcRed::create);
-    registry.register("unison", Unison::create);
-    registry.register("deezer", Deezer::create);
-}
-
-/// Lyrics returned by a provider. Can have optional translation and transliteration
-/// tracks that will be merged into a single TTML.
-pub struct ProviderLyrics {
-    pub lyrics: Lyrics,
-    pub tracks: Vec<LyricsTrack>,
-}
-
-#[allow(dead_code)]
-impl ProviderLyrics {
-    /// Adds a translation track.
-    fn translation(mut self, lrc: String, lang: String) -> Self {
-        self.tracks.push(LyricsTrack {
-            kind: TrackKind::Translation,
-            lang,
-            lrc,
-        });
-        self
-    }
-
-    /// Adds a transliteration track.
-    fn transliteration(mut self, lrc: String, lang: String) -> Self {
-        self.tracks.push(LyricsTrack {
-            kind: TrackKind::Transliteration,
-            lang,
-            lrc,
-        });
-        self
-    }
-}
-
-impl From<Lyrics> for ProviderLyrics {
-    fn from(lyrics: Lyrics) -> Self {
-        Self {
-            lyrics,
-            tracks: Vec::new(),
-        }
-    }
+pub fn create(entry: &ProviderEntry) -> Option<Box<dyn LyricsProvider>> {
+    let create = match entry.name.as_str() {
+        "lrclib" => Lrclib::create,
+        "lyrics.ovh" => LyricsOvh::create,
+        "lrcmux" => Lrcmux::create,
+        "kugou" => KuGou::create,
+        "netease" => NetEase::create,
+        "qqmusic" => QQMusic::create,
+        "applemusic" => AppleMusic::create,
+        "stixoi" => Stixoi::create,
+        "genie" => Genie::create,
+        "lrc.red" => LrcRed::create,
+        "unison" => Unison::create,
+        "deezer" => Deezer::create,
+        _ => return None,
+    };
+    Some(create(&entry.params))
 }
 
 pub trait LyricsProvider {
@@ -94,5 +46,31 @@ pub trait LyricsProvider {
     /// Never return a token, cookie or any other credential here.
     fn log_params(&self) -> Vec<(&'static str, String)> {
         Vec::new()
+    }
+}
+
+/// Lyrics plus extra tracks (e.g. translations) to merge into a single TTML.
+pub struct ProviderLyrics {
+    pub lyrics: Lyrics,
+    pub tracks: Vec<LyricsTrack>,
+}
+
+impl ProviderLyrics {
+    fn with_translation(mut self, lrc: String, lang: String) -> Self {
+        self.tracks.push(LyricsTrack {
+            kind: TrackKind::Translation,
+            lang,
+            lrc,
+        });
+        self
+    }
+}
+
+impl From<Lyrics> for ProviderLyrics {
+    fn from(lyrics: Lyrics) -> Self {
+        Self {
+            lyrics,
+            tracks: Vec::new(),
+        }
     }
 }

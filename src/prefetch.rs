@@ -55,8 +55,10 @@ pub fn enqueue(username: &str, track: &TrackInfo) -> Result<(), Error> {
 
 pub fn run(payload: &[u8]) -> Result<String, Error> {
     let job: Job = serde_json::from_slice(payload)?;
-    let query =
-        serde_urlencoded::to_string([("u", job.username.as_str()), ("id", job.track_id.as_str())])?;
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("u", &job.username)
+        .append_pair("id", &job.track_id)
+        .finish();
 
     let body = subsonicapi::call(&format!("getLyricsBySongId?{query}"))?;
     let message = match parse_lyrics_count(&body)? {

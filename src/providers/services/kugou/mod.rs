@@ -3,7 +3,7 @@ use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
     format::lrc,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -93,9 +93,8 @@ impl KuGou {
             .send()?;
 
         match response.status {
-            200 => response.json("the song search"),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("song search endpoint")),
+            200 => response.json("song search"),
+            _ => Err(response.error("song search endpoint")),
         }
     }
 
@@ -112,9 +111,8 @@ impl KuGou {
             .send()?;
 
         match response.status {
-            200 => response.json("the lyrics search"),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("lyrics search endpoint")),
+            200 => response.json("lyrics search"),
+            _ => Err(response.error("lyrics search endpoint")),
         }
     }
 
@@ -129,13 +127,11 @@ impl KuGou {
             .param("charset", "utf8")
             .send()?;
 
-        match response.status {
-            200 => {}
-            429 => return Err(response.rate_limited()),
-            _ => return Err(response.unexpected_status("download endpoint")),
+        if response.status != 200 {
+            return Err(response.error("download endpoint"));
         }
 
-        let encoded: DownloadResponse = response.json("the download")?;
+        let encoded: DownloadResponse = response.json("download")?;
 
         STANDARD
             .decode(&encoded.content)

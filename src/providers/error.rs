@@ -1,4 +1,3 @@
-use nd_pdk::lyrics::Error as LyricsError;
 use thiserror::Error;
 
 const DEFAULT_RETRY_AFTER_SECS: i64 = 60;
@@ -7,7 +6,7 @@ const MAX_RETRY_AFTER_SECS: i64 = 24 * 3600;
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("rate limited, retry in {retry_after_secs}s")]
     RateLimited { retry_after_secs: i64 },
@@ -18,20 +17,14 @@ pub enum ProviderError {
 
 impl ProviderError {
     pub fn other(message: impl Into<String>) -> Self {
-        ProviderError::Other(message.into())
+        Self::Other(message.into())
     }
 
     pub fn rate_limited(retry_after_secs: Option<i64>) -> Self {
-        ProviderError::RateLimited {
+        Self::RateLimited {
             retry_after_secs: retry_after_secs
                 .unwrap_or(DEFAULT_RETRY_AFTER_SECS)
                 .clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS),
         }
-    }
-}
-
-impl From<ProviderError> for LyricsError {
-    fn from(error: ProviderError) -> Self {
-        LyricsError::new(error.to_string())
     }
 }

@@ -1,11 +1,7 @@
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
-    providers::{
-        LyricsProvider, ProviderLyrics,
-        error::{ProviderError, ProviderResult},
-        http::Http,
-    },
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
@@ -91,16 +87,15 @@ impl LyricsProvider for Unison {
         let response = request.send()?;
 
         let record = match response.status {
-            200 => response.json::<Record>("Unison Lyrics API response")?,
+            200 => response.json::<Record>("Unison Lyrics API")?,
             404 => return Ok(None),
-            429 => return Err(response.rate_limited()),
-            _ => return Err(response.unexpected_status("Unison Lyrics API")),
+            _ => return Err(response.error("Unison Lyrics API")),
         };
 
         let data = match record {
             Record::Success { data } => data,
             Record::Failure { error, code, hint } => {
-                return Err(ProviderError::Other(format!(
+                return Err(ProviderError::other(format!(
                     "Unison Lyrics API error: {} (code: {}, hint: {})",
                     error, code, hint
                 )));

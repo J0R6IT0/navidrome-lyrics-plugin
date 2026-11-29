@@ -59,8 +59,7 @@ impl LrcRed {
         match response.status {
             200 => response.json::<SearchResponse>("search").map(|r| r.hits),
             404 => Ok(Vec::new()),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the search endpoint")),
+            _ => Err(response.error("the search endpoint")),
         }
     }
 
@@ -83,8 +82,7 @@ impl LrcRed {
                     }
                 }
                 404 => {}
-                429 => return Err(response.rate_limited()),
-                _ => return Err(response.unexpected_status("the lyrics file")),
+                _ => return Err(response.error("the lyrics file")),
             }
         }
 

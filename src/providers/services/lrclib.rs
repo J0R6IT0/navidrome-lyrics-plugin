@@ -82,8 +82,7 @@ impl Lrclib {
         match response.status {
             200 => response.json("get").map(Some),
             404 | 503 => Ok(None),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the get endpoint")),
+            _ => Err(response.error("the get endpoint")),
         }
     }
 
@@ -99,8 +98,7 @@ impl Lrclib {
         let response = request.send()?;
         match response.status {
             200 => response.json("search"),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the search endpoint")),
+            _ => Err(response.error("the search endpoint")),
         }
     }
 }

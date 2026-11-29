@@ -1,10 +1,9 @@
-use super::host::get_string;
-use crate::config::Result;
+use super::{Result, host::get_string};
 use extism_pdk::warn;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderParams(BTreeMap<String, String>);
 
 impl ProviderParams {
@@ -27,16 +26,7 @@ pub enum ProviderMode {
 }
 
 impl ProviderMode {
-    pub fn slug(&self) -> &'static str {
-        match self {
-            ProviderMode::Priority => "priority",
-            ProviderMode::Rotation => "rotation",
-            ProviderMode::TypePriority => "type",
-            ProviderMode::BestSyncLevel => "sync",
-        }
-    }
-
-    pub fn from_slug(slug: &str) -> Option<ProviderMode> {
+    pub(super) fn from_slug(slug: &str) -> Option<Self> {
         match slug.trim().to_ascii_lowercase().as_str() {
             "priority" => Some(ProviderMode::Priority),
             "rotation" => Some(ProviderMode::Rotation),
@@ -47,7 +37,7 @@ impl ProviderMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderEntry {
     pub name: String,
     pub params: ProviderParams,
@@ -57,8 +47,8 @@ impl ProviderEntry {
     pub fn id(&self) -> String {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
-            for byte in bytes {
-                hash ^= *byte as u64;
+            for &byte in bytes {
+                hash ^= u64::from(byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
@@ -94,31 +84,17 @@ pub(super) fn resolve_list() -> Result<Vec<ProviderEntry>> {
     }
 }
 
-pub(super) fn resolve_mode() -> Result<ProviderMode> {
-    let Some(raw) = get_string("providerMode")? else {
-        return Ok(ProviderMode::default());
-    };
-
-    match ProviderMode::from_slug(&raw) {
-        Some(mode) => Ok(mode),
-        None => {
-            let fallback = ProviderMode::default();
-            warn!("unknown providerMode '{raw}', using '{}'", fallback.slug());
-            Ok(fallback)
-        }
-    }
-}
-
 fn parse_providers(raw: &str) -> Option<Vec<ProviderEntry>> {
     let rows: Vec<BTreeMap<String, Value>> = serde_json::from_str(raw).ok()?;
 
-    let mut seen = HashSet::new();
-    Some(
-        rows.into_iter()
-            .filter_map(parse_provider_row)
-            .filter(|entry| seen.insert(entry.clone()))
-            .collect(),
-    )
+    let mut providers = Vec::new();
+    for entry in rows.into_iter().filter_map(parse_provider_row) {
+        if !providers.contains(&entry) {
+            providers.push(entry);
+        }
+    }
+
+    Some(providers)
 }
 
 fn parse_provider_row(mut row: BTreeMap<String, Value>) -> Option<ProviderEntry> {
@@ -159,6 +135,7 @@ fn parse_provider_row(mut row: BTreeMap<String, Value>) -> Option<ProviderEntry>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn entry(name: &str, params: &[(&str, &str)]) -> ProviderEntry {
         ProviderEntry {
@@ -173,12 +150,104 @@ mod tests {
     }
 
     #[track_caller]
-    fn check_providers(raw: &str, expected: Option<Vec<ProviderEntry>>) {
-        assert_eq!(parse_providers(raw), expected, "providers from {raw}");
+    fn check_providers(raw: &str, expected: Option<&[ProviderEntry]>) {
+        assert_eq!(
+            parse_providers(raw).as_deref(),
+            expected,
+            "providers from {raw}"
+        );
+    }
+
+    #[track_caller]
+    fn check_flag(row: &str, key: &str, expected: bool) {
+        let providers = parse_providers(&format!("[{row}]")).expect("valid JSON");
+        assert_eq!(providers[0].params.flag(key), expected, "{key} in {row}");
     }
 
     #[test]
-    fn providers_that_differ_have_different_ids() {
+    fn providers_keep_their_order() {
+        check_providers(
+            r#"[{"provider":"lrclib"},{"provider":"lyrics.ovh"}]"#,
+            Some(&[entry("lrclib", &[]), entry("lyrics.ovh", &[])]),
+        );
+    }
+
+    #[test]
+    fn params_are_trimmed() {
+        check_providers(
+            r#"[{"provider":"applemusic","mediaUserToken":" abc ","storefront":"gb"}]"#,
+            Some(&[entry(
+                "applemusic",
+                &[("mediaUserToken", "abc"), ("storefront", "gb")],
+            )]),
+        );
+    }
+
+    #[test]
+    fn list_params_are_joined_with_commas() {
+        check_providers(
+            r#"[{"provider":"lrcmux","sources":["lrclib"," kugou ",""]}]"#,
+            Some(&[entry("lrcmux", &[("sources", "lrclib,kugou")])]),
+        );
+    }
+
+    #[test]
+    fn checkboxes_are_flags() {
+        let row = r#"{"provider":"kugou","on":true,"off":false}"#;
+        check_flag(row, "on", true);
+        check_flag(row, "off", false);
+        check_flag(row, "missing", false);
+    }
+
+    #[test]
+    fn blank_params_are_dropped() {
+        check_providers(
+            r#"[{"provider":"lrclib","baseUrl":"   ","storefront":"","sources":[]}]"#,
+            Some(&[entry("lrclib", &[])]),
+        );
+    }
+
+    #[test]
+    fn nameless_providers_are_dropped() {
+        check_providers(
+            r#"[{"provider":""},{"provider":"  "},{"baseUrl":"http://a"},{"provider":"kugou"}]"#,
+            Some(&[entry("kugou", &[])]),
+        );
+    }
+
+    #[test]
+    fn duplicate_providers_are_dropped() {
+        check_providers(
+            r#"[{"provider":"kugou"},{"provider":"kugou"},{"provider":"netease"}]"#,
+            Some(&[entry("kugou", &[]), entry("netease", &[])]),
+        );
+    }
+
+    #[test]
+    fn same_provider_with_different_params_is_kept() {
+        check_providers(
+            r#"[{"provider":"lrclib","baseUrl":"http://a"},{"provider":"lrclib","baseUrl":"http://b"}]"#,
+            Some(&[
+                entry("lrclib", &[("baseUrl", "http://a")]),
+                entry("lrclib", &[("baseUrl", "http://b")]),
+            ]),
+        );
+    }
+
+    #[test]
+    fn malformed_lists_are_rejected() {
+        for raw in ["not json", "", "{}", r#"{"provider":"lrclib"}"#, "[1,2]"] {
+            check_providers(raw, None);
+        }
+    }
+
+    #[test]
+    fn an_empty_list_is_valid() {
+        check_providers("[]", Some(&[]));
+    }
+
+    #[test]
+    fn different_providers_get_different_ids() {
         let entries = [
             entry("lrclib", &[]),
             entry("kugou", &[]),
@@ -189,92 +258,6 @@ mod tests {
         let ids: Vec<String> = entries.iter().map(ProviderEntry::id).collect();
         let unique: HashSet<&String> = ids.iter().collect();
 
-        assert_eq!(unique.len(), ids.len(), "cache ids collided: {ids:?}");
-    }
-
-    #[test]
-    fn providers_are_parsed() {
-        check_providers(
-            r#"[{"provider":"lrclib"},{"provider":"lyrics.ovh"}]"#,
-            Some(vec![entry("lrclib", &[]), entry("lyrics.ovh", &[])]),
-        );
-    }
-
-    #[test]
-    fn provider_parameters_are_parsed() {
-        check_providers(
-            r#"[{"provider":"applemusic","mediaUserToken":" abc ","storefront":"gb"}]"#,
-            Some(vec![entry(
-                "applemusic",
-                &[("mediaUserToken", "abc"), ("storefront", "gb")],
-            )]),
-        );
-    }
-
-    #[test]
-    fn array_params_are_joined_with_commas() {
-        check_providers(
-            r#"[{"provider":"lrcmux","sources":["lrclib"," kugou ",""]}]"#,
-            Some(vec![entry("lrcmux", &[("sources", "lrclib,kugou")])]),
-        );
-    }
-
-    #[test]
-    fn checkbox_params_are_flags() {
-        let providers = parse_providers(
-            r#"[{"provider":"kugou","on":true,"off":false},{"provider":"netease"}]"#,
-        )
-        .unwrap();
-
-        assert!(providers[0].params.flag("on"));
-        assert!(!providers[0].params.flag("off"));
-        assert!(!providers[1].params.flag("on"));
-    }
-
-    #[test]
-    fn blank_params_are_ignored() {
-        check_providers(
-            r#"[{"provider":"lrclib","baseUrl":"   ","storefront":"","sources":[]}]"#,
-            Some(vec![entry("lrclib", &[])]),
-        );
-    }
-
-    #[test]
-    fn a_provider_without_a_name_is_skipped() {
-        check_providers(
-            r#"[{"provider":""},{"provider":"  "},{"baseUrl":"http://a"},{"provider":"kugou"}]"#,
-            Some(vec![entry("kugou", &[])]),
-        );
-    }
-
-    #[test]
-    fn two_equal_providers_are_deduplicated() {
-        check_providers(
-            r#"[{"provider":"kugou"},{"provider":"kugou"},{"provider":"netease"}]"#,
-            Some(vec![entry("kugou", &[]), entry("netease", &[])]),
-        );
-    }
-
-    #[test]
-    fn two_providers_with_different_params_are_kept() {
-        check_providers(
-            r#"[{"provider":"lrclib","baseUrl":"http://a"},{"provider":"lrclib","baseUrl":"http://b"}]"#,
-            Some(vec![
-                entry("lrclib", &[("baseUrl", "http://a")]),
-                entry("lrclib", &[("baseUrl", "http://b")]),
-            ]),
-        );
-    }
-
-    #[test]
-    fn invalid_provider_list_json_is_rejected() {
-        for raw in ["not json", "", "{}", r#"{"provider":"lrclib"}"#, "[1,2]"] {
-            check_providers(raw, None);
-        }
-    }
-
-    #[test]
-    fn an_empty_provider_list_is_valid() {
-        check_providers("[]", Some(Vec::new()));
+        assert_eq!(unique.len(), ids.len(), "ids collided: {ids:?}");
     }
 }

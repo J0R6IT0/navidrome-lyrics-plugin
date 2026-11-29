@@ -11,7 +11,7 @@ use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
     format::lrc,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use extism_pdk::{info, warn};
@@ -237,7 +237,7 @@ impl QQMusic {
             .send()?;
 
         if response.status != 200 {
-            return Err(response.unexpected_status("the API"));
+            return Err(response.error("the API"));
         }
 
         let parsed: ApiResponse<T> = response.json("API")?;

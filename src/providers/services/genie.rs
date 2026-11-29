@@ -3,7 +3,7 @@ use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
     format::lrc,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
@@ -35,8 +35,7 @@ impl Genie {
 
         match response.status {
             200 => parse_candidates(&response.text()),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the search")),
+            _ => Err(response.error("the search")),
         }
     }
 
@@ -48,8 +47,7 @@ impl Genie {
 
         match response.status {
             200 => Ok(parse_duration(&response.text())),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the song detail page")),
+            _ => Err(response.error("the song detail page")),
         }
     }
 
@@ -62,9 +60,8 @@ impl Genie {
 
         match response.status {
             200 => Ok(parse_lyrics(&response.text())),
-            429 => Err(response.rate_limited()),
             500 => Ok(None),
-            _ => Err(response.unexpected_status("the lyrics endpoint")),
+            _ => Err(response.error("the lyrics endpoint")),
         }
     }
 }

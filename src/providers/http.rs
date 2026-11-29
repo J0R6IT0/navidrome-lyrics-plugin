@@ -1,14 +1,23 @@
-use crate::providers::{BROWSER_USER_AGENT, ProviderResult, USER_AGENT, error::ProviderError};
+use crate::providers::{ProviderError, ProviderResult};
 use nd_pdk::host::http::{self, HTTPRequest};
 use serde::de::DeserializeOwned;
 use std::{borrow::Cow, collections::HashMap};
+
+const USER_AGENT: &str = concat!(
+    "navidrome-lyrics-plugin/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/J0R6IT0/navidrome-lyrics-plugin)"
+);
+
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:150.0) Gecko/20100101 Firefox/150.0";
 
 const TIMEOUT_MS: i32 = 15_000;
 
 pub struct Http {
     method: &'static str,
-    base_url: String,
-    params: Vec<(String, String)>,
+    url: String,
+    params: Vec<(&'static str, String)>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -25,15 +34,20 @@ impl Http {
     fn new(method: &'static str, url: impl Into<String>) -> Self {
         Self {
             method,
-            base_url: url.into(),
+            url: url.into(),
             params: Vec::new(),
             headers: HashMap::from([("User-Agent".to_string(), USER_AGENT.to_string())]),
             body: Vec::new(),
         }
     }
 
-    pub fn param(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.params.push((name.to_string(), value.into()));
+    /// Hides the plugin behind a regular browser User-Agent.
+    pub fn browser(self) -> Self {
+        self.header("User-Agent", BROWSER_USER_AGENT)
+    }
+
+    pub fn param(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.params.push((name, value.into()));
         self
     }
 
@@ -47,32 +61,26 @@ impl Http {
         self
     }
 
-    /// For providers that should not know the real plugin User Agent
-    /// and instead use a standard browser one.
-    pub fn browser(self) -> Self {
-        self.header("User-Agent", BROWSER_USER_AGENT)
-    }
-
     pub fn body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self
     }
 
-    pub fn url(&self) -> ProviderResult<String> {
+    pub fn url(&self) -> String {
         if self.params.is_empty() {
-            return Ok(self.base_url.clone());
+            return self.url.clone();
         }
 
-        let query = serde_urlencoded::to_string(&self.params)
-            .map_err(|e| ProviderError::other(format!("failed to encode the query string: {e}")))?;
-
-        Ok(format!("{}?{query}", self.base_url))
+        let query = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&self.params)
+            .finish();
+        format!("{}?{query}", self.url)
     }
 
     pub fn send(self) -> ProviderResult<Response> {
         let response = http::send(HTTPRequest {
             method: self.method.to_string(),
-            url: self.url()?,
+            url: self.url(),
             headers: self.headers,
             no_follow_redirects: false,
             body: self.body,
@@ -92,17 +100,10 @@ impl Http {
 pub struct Response {
     pub status: i32,
     headers: HashMap<String, String>,
-    pub body: Vec<u8>,
+    body: Vec<u8>,
 }
 
 impl Response {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
     pub fn text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body)
     }
@@ -112,16 +113,53 @@ impl Response {
             .map_err(|e| ProviderError::other(format!("failed to parse the {what} response: {e}")))
     }
 
-    pub fn unexpected_status(&self, what: &str) -> ProviderError {
-        ProviderError::other(format!("{what} returned status {}", self.status))
+    pub fn error(&self, what: &str) -> ProviderError {
+        match self.status {
+            429 => self.rate_limited(),
+            status => ProviderError::other(format!("{what} returned status {status}")),
+        }
     }
 
     pub fn rate_limited(&self) -> ProviderError {
-        ProviderError::rate_limited(self.header("Retry-After").and_then(parse_retry_after))
+        // TODO: also support the HTTP-date format
+        let retry_after = self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+            .and_then(|(_, value)| value.trim().parse().ok());
+        ProviderError::rate_limited(retry_after)
     }
 }
 
-// TODO: support also the date format
-fn parse_retry_after(value: &str) -> Option<i64> {
-    value.trim().parse().ok()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn check_error(status: i32, retry_after: Option<&str>, expected: &str) {
+        let response = Response {
+            status,
+            headers: retry_after
+                .map(|value| ("retry-after".to_string(), value.to_string()))
+                .into_iter()
+                .collect(),
+            body: Vec::new(),
+        };
+
+        assert_eq!(response.error("the search").to_string(), expected);
+    }
+
+    #[test]
+    fn status_errors() {
+        check_error(500, None, "the search returned status 500");
+        check_error(429, None, "rate limited, retry in 60s");
+        check_error(429, Some(" 120 "), "rate limited, retry in 120s");
+        check_error(429, Some("0"), "rate limited, retry in 1s");
+        check_error(429, Some("999999"), "rate limited, retry in 86400s");
+        check_error(
+            429,
+            Some("Wed, 21 Oct 2026 07:28:00 GMT"),
+            "rate limited, retry in 60s",
+        );
+    }
 }

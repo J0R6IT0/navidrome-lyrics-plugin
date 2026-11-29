@@ -1,33 +1,39 @@
-use std::time::Duration;
-
-use crate::{
-    config::ttl::{DEFAULT_CACHE_TTL, DEFAULT_NEGATIVE_CACHE_TTL},
-    types::{Lyrics, LyricsKind},
-};
+use crate::types::{Lyrics, LyricsKind};
 use extism_pdk::warn;
-use host::{get_bool, get_f64, get_optional_i32, get_raw_string, get_string};
+use host::{get_bool, get_clamped_i64, get_optional_i32, get_parsed, get_raw_string, get_string};
 use nd_pdk::lyrics::Error;
+use std::{ops::RangeInclusive, time::Duration};
 
 mod host;
 mod providers;
-mod ttl;
 
 pub use providers::{ProviderEntry, ProviderMode, ProviderParams};
-pub use ttl::TypeCacheTtls;
+
+type Result<T> = std::result::Result<T, Error>;
 
 const DEFAULT_LYRICS_FORMATS: [LyricsKind; 2] = [LyricsKind::Lrc, LyricsKind::Plain];
 
 const DEFAULT_PLAIN_EXTENSION: &str = "txt";
 const DEFAULT_INSTRUMENTAL_EXTENSION: &str = "txt";
 
-const DEFAULT_DURATION_TOLERANCE: Duration = Duration::from_secs(3);
-const MIN_DURATION_TOLERANCE: Duration = Duration::from_secs(1);
-const MAX_DURATION_TOLERANCE: Duration = Duration::from_secs(3600);
+const DEFAULT_CACHE_TTL: i64 = 168;
+const DEFAULT_NEGATIVE_CACHE_TTL: i64 = 24;
+const CACHE_TTL_RANGE: RangeInclusive<i64> = 1..=1_000_000;
+const DEFAULT_PER_KIND_CACHE_TTLS: CacheTtls = CacheTtls {
+    plain: 72,
+    lrc: 168,
+    elrc: 336,
+    ttml: 336,
+    srt: 168,
+    lyricsfile: 168,
+    instrumental: 336,
+};
 
-const DEFAULT_INSTRUMENTAL_TEXT: &str = "Instrumental";
 const DEFAULT_FOLDER_TEMPLATE: &str = "_lyrics/{type}/{track:album_artist} - {track:album}/{track:disc_number:2} - {track:track_number:2} {track:title}";
+const DEFAULT_INSTRUMENTAL_TEXT: &str = "Instrumental";
 
-type Result<T> = std::result::Result<T, Error>;
+const DEFAULT_DURATION_TOLERANCE_SECS: i64 = 3;
+const DURATION_TOLERANCE_SECS_RANGE: RangeInclusive<i64> = 1..=3600;
 
 pub struct PluginConfig {
     pub lyrics_type_priority: Vec<LyricsKind>,
@@ -36,10 +42,8 @@ pub struct PluginConfig {
     pub plain_extension: String,
     pub instrumental_extension: String,
     pub enable_cache: bool,
-    pub per_type_cache_ttl: bool,
-    pub cache_ttl_hours: i64,
-    pub type_cache_ttl_hours: TypeCacheTtls,
-    pub negative_cache: bool,
+    pub cache_ttl_hours: CacheTtls,
+    pub enable_negative_cache: bool,
     pub negative_cache_ttl_hours: i64,
     pub providers: Vec<ProviderEntry>,
     pub provider_mode: ProviderMode,
@@ -53,38 +57,8 @@ pub struct PluginConfig {
     pub require_album_match: bool,
 }
 
-impl Default for PluginConfig {
-    fn default() -> Self {
-        Self {
-            lyrics_type_priority: DEFAULT_LYRICS_FORMATS.to_vec(),
-            write_lyrics: false,
-            upgrade_lyrics: false,
-            plain_extension: DEFAULT_PLAIN_EXTENSION.to_string(),
-            instrumental_extension: DEFAULT_INSTRUMENTAL_EXTENSION.to_string(),
-            enable_cache: true,
-            per_type_cache_ttl: false,
-            cache_ttl_hours: DEFAULT_CACHE_TTL,
-            type_cache_ttl_hours: TypeCacheTtls::default(),
-            negative_cache: true,
-            negative_cache_ttl_hours: DEFAULT_NEGATIVE_CACHE_TTL,
-            providers: vec![],
-            provider_mode: ProviderMode::default(),
-            prefer_uncensored: false,
-            write_to_specific_folder: false,
-            write_to_specific_folder_library_id: None,
-            write_to_specific_folder_template: DEFAULT_FOLDER_TEMPLATE.to_string(),
-            strip_section_labels: false,
-            instrumental_text: Some(DEFAULT_INSTRUMENTAL_TEXT.to_string()),
-            duration_tolerance: DEFAULT_DURATION_TOLERANCE,
-            require_album_match: false,
-        }
-    }
-}
-
 impl PluginConfig {
     pub fn load() -> Result<Self> {
-        let per_type_cache_ttl = get_bool("perTypeCacheTtl", false)?;
-
         Ok(Self {
             lyrics_type_priority: resolve_lyrics_type_priority()?,
             write_lyrics: get_bool("writeLyrics", false)?,
@@ -95,19 +69,15 @@ impl PluginConfig {
                 DEFAULT_INSTRUMENTAL_EXTENSION,
             )?,
             enable_cache: get_bool("enableCache", true)?,
-            per_type_cache_ttl,
-            cache_ttl_hours: ttl::resolve_global()?,
-            type_cache_ttl_hours: if per_type_cache_ttl {
-                // This costs several host round-trips, so only call it
-                // when per-type mode is actually enabled.
-                ttl::resolve_per_type()?
-            } else {
-                TypeCacheTtls::default()
-            },
-            negative_cache: get_bool("negativeCache", true)?,
-            negative_cache_ttl_hours: ttl::resolve_negative()?,
+            cache_ttl_hours: resolve_cache_ttls()?,
+            enable_negative_cache: get_bool("negativeCache", true)?,
+            negative_cache_ttl_hours: resolve_cache_ttl(
+                "negativeCacheTtlHours",
+                DEFAULT_NEGATIVE_CACHE_TTL,
+            )?,
             providers: providers::resolve_list()?,
-            provider_mode: providers::resolve_mode()?,
+            provider_mode: get_parsed("providerMode", "provider mode", ProviderMode::from_slug)?
+                .unwrap_or_default(),
             prefer_uncensored: get_bool("preferUncensored", false)?,
             write_to_specific_folder: get_bool("writeToSpecificFolder", false)?,
             write_to_specific_folder_library_id: get_optional_i32(
@@ -131,11 +101,7 @@ impl PluginConfig {
     }
 
     pub fn cache_ttl_hours_for(&self, kind: LyricsKind) -> i64 {
-        if self.per_type_cache_ttl {
-            self.type_cache_ttl_hours.get(kind)
-        } else {
-            self.cache_ttl_hours
-        }
+        self.cache_ttl_hours.get(kind)
     }
 
     pub fn skips_instrumental(&self) -> bool {
@@ -155,9 +121,137 @@ impl PluginConfig {
     }
 }
 
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            lyrics_type_priority: DEFAULT_LYRICS_FORMATS.to_vec(),
+            write_lyrics: false,
+            upgrade_lyrics: false,
+            plain_extension: DEFAULT_PLAIN_EXTENSION.to_string(),
+            instrumental_extension: DEFAULT_INSTRUMENTAL_EXTENSION.to_string(),
+            enable_cache: true,
+            cache_ttl_hours: CacheTtls::uniform(DEFAULT_CACHE_TTL),
+            enable_negative_cache: true,
+            negative_cache_ttl_hours: DEFAULT_NEGATIVE_CACHE_TTL,
+            providers: vec![],
+            provider_mode: ProviderMode::default(),
+            prefer_uncensored: false,
+            write_to_specific_folder: false,
+            write_to_specific_folder_library_id: None,
+            write_to_specific_folder_template: DEFAULT_FOLDER_TEMPLATE.to_string(),
+            strip_section_labels: false,
+            instrumental_text: Some(DEFAULT_INSTRUMENTAL_TEXT.to_string()),
+            duration_tolerance: Duration::from_secs(DEFAULT_DURATION_TOLERANCE_SECS.unsigned_abs()),
+            require_album_match: false,
+        }
+    }
+}
+
+/// Cache TTL in hours for each lyrics kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheTtls {
+    plain: i64,
+    lrc: i64,
+    elrc: i64,
+    ttml: i64,
+    srt: i64,
+    lyricsfile: i64,
+    instrumental: i64,
+}
+
+impl CacheTtls {
+    const fn uniform(hours: i64) -> Self {
+        Self {
+            plain: hours,
+            lrc: hours,
+            elrc: hours,
+            ttml: hours,
+            srt: hours,
+            lyricsfile: hours,
+            instrumental: hours,
+        }
+    }
+
+    fn get(&self, kind: LyricsKind) -> i64 {
+        match kind {
+            LyricsKind::Plain => self.plain,
+            LyricsKind::Lrc => self.lrc,
+            LyricsKind::Elrc => self.elrc,
+            LyricsKind::Ttml => self.ttml,
+            LyricsKind::Srt => self.srt,
+            LyricsKind::Lyricsfile => self.lyricsfile,
+            LyricsKind::Instrumental => self.instrumental,
+        }
+    }
+}
+
 /// Read on its own to avoid loading the whole config on every playback event.
 pub fn fetch_on_play() -> Result<bool> {
     get_bool("fetchOnPlay", false)
+}
+
+fn resolve_lyrics_type_priority() -> Result<Vec<LyricsKind>> {
+    let order = get_string("lyricsFormats")?
+        .map(|raw| parse_lyrics_formats(&raw))
+        .unwrap_or_default();
+
+    if order.is_empty() {
+        let fallback = DEFAULT_LYRICS_FORMATS.map(LyricsKind::slug).join(" + ");
+        warn!("no lyrics formats enabled, defaulting to {fallback}");
+        return Ok(DEFAULT_LYRICS_FORMATS.to_vec());
+    }
+
+    Ok(order)
+}
+
+fn parse_lyrics_formats(raw: &str) -> Vec<LyricsKind> {
+    let mut order = Vec::new();
+    for kind in raw.split(',').filter_map(LyricsKind::from_slug) {
+        if kind != LyricsKind::Instrumental && !order.contains(&kind) {
+            order.push(kind);
+        }
+    }
+
+    order
+}
+
+fn resolve_extension(key: &str, default: &str) -> Result<String> {
+    Ok(get_parsed(key, "file extension", parse_extension)?.unwrap_or_else(|| default.to_string()))
+}
+
+fn parse_extension(raw: &str) -> Option<String> {
+    let extension: String = raw
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+
+    (!extension.is_empty()).then_some(extension)
+}
+
+fn resolve_cache_ttls() -> Result<CacheTtls> {
+    if !get_bool("perTypeCacheTtl", false)? {
+        let hours = resolve_cache_ttl("cacheTtlHours", DEFAULT_CACHE_TTL)?;
+        return Ok(CacheTtls::uniform(hours));
+    }
+
+    let default = DEFAULT_PER_KIND_CACHE_TTLS;
+    Ok(CacheTtls {
+        plain: resolve_cache_ttl("plainCacheTtlHours", default.plain)?,
+        lrc: resolve_cache_ttl("lrcCacheTtlHours", default.lrc)?,
+        elrc: resolve_cache_ttl("elrcCacheTtlHours", default.elrc)?,
+        ttml: resolve_cache_ttl("ttmlCacheTtlHours", default.ttml)?,
+        srt: resolve_cache_ttl("srtCacheTtlHours", default.srt)?,
+        lyricsfile: resolve_cache_ttl("lyricsfileCacheTtlHours", default.lyricsfile)?,
+        instrumental: resolve_cache_ttl("instrumentalCacheTtlHours", default.instrumental)?,
+    })
+}
+
+fn resolve_cache_ttl(key: &str, default: i64) -> Result<i64> {
+    get_clamped_i64(key, default, CACHE_TTL_RANGE)
 }
 
 fn resolve_instrumental_text() -> Result<Option<String>> {
@@ -168,74 +262,14 @@ fn resolve_instrumental_text() -> Result<Option<String>> {
     })
 }
 
-fn resolve_lyrics_type_priority() -> Result<Vec<LyricsKind>> {
-    let order = match get_string("lyricsFormats")? {
-        Some(raw) => parse_lyrics_formats(&raw),
-        None => Vec::new(),
-    };
-
-    if order.is_empty() {
-        let fallback = DEFAULT_LYRICS_FORMATS.map(|kind| kind.slug()).join(" + ");
-        warn!("no lyrics formats enabled, defaulting to {fallback}");
-        return Ok(DEFAULT_LYRICS_FORMATS.to_vec());
-    }
-
-    Ok(order)
-}
-
-fn parse_lyrics_formats(raw: &str) -> Vec<LyricsKind> {
-    let mut order: Vec<LyricsKind> = Vec::new();
-    for slug in raw.split(',') {
-        if let Some(kind) = LyricsKind::from_slug(slug)
-            && kind != LyricsKind::Instrumental
-            && !order.contains(&kind)
-        {
-            order.push(kind);
-        }
-    }
-
-    order
-}
-
-fn resolve_extension(key: &str, default_value: &str) -> Result<String> {
-    let extension = get_string(key)?
-        .map(|s| normalize_extension(&s))
-        .unwrap_or_else(|| default_value.to_string());
-
-    if extension.is_empty() {
-        warn!("{key} resolved to empty string, using '{default_value}'");
-        return Ok(default_value.to_string());
-    }
-
-    Ok(extension)
-}
-
-fn normalize_extension(ext: &str) -> String {
-    ext.trim()
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        })
-        .collect()
-}
-
 fn resolve_duration_tolerance() -> Result<Duration> {
-    let raw = get_f64(
+    let secs = get_clamped_i64(
         "durationToleranceSeconds",
-        DEFAULT_DURATION_TOLERANCE.as_secs_f64(),
+        DEFAULT_DURATION_TOLERANCE_SECS,
+        DURATION_TOLERANCE_SECS_RANGE,
     )?;
 
-    let duration = Duration::from_secs_f64(raw.clamp(
-        MIN_DURATION_TOLERANCE.as_secs_f64(),
-        MAX_DURATION_TOLERANCE.as_secs_f64(),
-    ));
-
-    if duration.as_secs_f64() != raw {
-        warn!("durationToleranceSeconds {raw} is out of range, clamping to {duration:?}");
-    }
-
-    Ok(duration)
+    Ok(Duration::from_secs(secs.unsigned_abs()))
 }
 
 #[cfg(test)]
@@ -248,35 +282,60 @@ mod tests {
     }
 
     #[track_caller]
-    fn check_extension(raw: &str, expected: &str) {
-        assert_eq!(normalize_extension(raw), expected, "extension from {raw:?}");
+    fn check_extension(raw: &str, expected: Option<&str>) {
+        assert_eq!(
+            parse_extension(raw).as_deref(),
+            expected,
+            "extension from {raw:?}"
+        );
     }
 
     #[track_caller]
-    fn check_accepted(priority: &[LyricsKind], lyrics: Lyrics, expected: bool) {
+    fn check_file_extension(kind: LyricsKind, expected: &str) {
         let config = PluginConfig {
-            lyrics_type_priority: priority.to_vec(),
+            plain_extension: "text".to_string(),
+            instrumental_extension: "inst".to_string(),
             ..PluginConfig::default()
         };
 
         assert_eq!(
-            config.accepts(&lyrics),
+            config.extension_for(kind),
             expected,
-            "{lyrics:?} with {priority:?}"
+            "file extension for {kind:?}"
         );
     }
 
     #[track_caller]
-    fn check_cache_ttl(config: &PluginConfig, kind: LyricsKind, expected: i64) {
+    fn check_ttl(ttls: CacheTtls, kind: LyricsKind, expected: i64) {
+        assert_eq!(ttls.get(kind), expected, "ttl for {kind:?}");
+    }
+
+    #[track_caller]
+    fn check_cached_longer(longer: LyricsKind, shorter: LyricsKind) {
+        let ttls = DEFAULT_PER_KIND_CACHE_TTLS;
+        let (long, short) = (ttls.get(longer), ttls.get(shorter));
+        assert!(
+            long > short,
+            "{longer:?} ({long}h) should outlive {shorter:?} ({short}h)"
+        );
+    }
+
+    #[track_caller]
+    fn check_accepted(enabled: &[LyricsKind], lyrics: &Lyrics, expected: bool) {
+        let config = PluginConfig {
+            lyrics_type_priority: enabled.to_vec(),
+            ..PluginConfig::default()
+        };
+
         assert_eq!(
-            config.cache_ttl_hours_for(kind),
+            config.accepts(lyrics),
             expected,
-            "ttl for {kind:?}"
+            "{lyrics:?} with {enabled:?} enabled"
         );
     }
 
     #[test]
-    fn formats_are_tried_in_the_order_they_were_listed() {
+    fn formats_keep_their_order() {
         check_formats(
             "ttml,lyricsfile,elrc,lrc,srt,plain",
             &[
@@ -292,159 +351,135 @@ mod tests {
     }
 
     #[test]
-    fn format_names_ignore_case_and_padding() {
+    fn formats_ignore_case_and_padding() {
         check_formats(" LRC , Plain ", &[LyricsKind::Lrc, LyricsKind::Plain]);
     }
 
     #[test]
-    fn a_format_listed_twice_is_wanted_once() {
+    fn duplicate_formats_are_dropped() {
         check_formats("lrc,lrc", &[LyricsKind::Lrc]);
+        check_formats("lrc,plain,lrc", &[LyricsKind::Lrc, LyricsKind::Plain]);
     }
 
     #[test]
-    fn formats_nobody_recognises_are_dropped() {
-        check_formats("lrc,bogus,,lrc", &[LyricsKind::Lrc]);
-        check_formats("", &[]);
+    fn unknown_formats_are_dropped() {
+        check_formats("lrc,bogus,,plain", &[LyricsKind::Lrc, LyricsKind::Plain]);
         check_formats("bogus", &[]);
+        check_formats("", &[]);
     }
 
     #[test]
-    fn instrumental_is_never_a_requested_format() {
+    fn instrumental_is_not_a_format() {
         check_formats("instrumental,plain", &[LyricsKind::Plain]);
         check_formats("instrumental", &[]);
     }
 
     #[test]
-    fn instrumental_tracks_are_skipped_only_when_their_text_is_blank() {
-        let config = PluginConfig {
-            instrumental_text: None,
-            ..PluginConfig::default()
-        };
-
-        assert!(config.skips_instrumental());
+    fn extensions_drop_leading_dots_and_padding() {
+        check_extension("lrc", Some("lrc"));
+        check_extension(".lrc", Some("lrc"));
+        check_extension("...lrc", Some("lrc"));
+        check_extension("  .txt  ", Some("txt"));
     }
 
     #[test]
-    fn one_ttl_covers_every_format_until_per_type_is_turned_on() {
-        let config = PluginConfig {
-            per_type_cache_ttl: false,
-            cache_ttl_hours: 168,
-            type_cache_ttl_hours: TypeCacheTtls {
-                plain: 1,
-                ..TypeCacheTtls::default()
-            },
-            ..PluginConfig::default()
-        };
-
-        check_cache_ttl(&config, LyricsKind::Ttml, 168);
-        check_cache_ttl(&config, LyricsKind::Plain, 168);
+    fn extensions_drop_path_and_reserved_characters() {
+        check_extension("txt/../../evil", Some("txt....evil"));
+        check_extension(r"txt\..\evil", Some("txt..evil"));
+        check_extension("../../etc/passwd", Some("..etcpasswd"));
+        check_extension(r#"a:*?"<>|b"#, Some("ab"));
+        check_extension("a\tb", Some("ab"));
     }
 
     #[test]
-    fn per_type_ttls_give_each_format_its_own() {
-        let config = PluginConfig {
-            per_type_cache_ttl: true,
-            cache_ttl_hours: 168,
-            type_cache_ttl_hours: TypeCacheTtls {
-                plain: 1,
-                lrc: 2,
-                elrc: 3,
-                ttml: 4,
-                srt: 5,
-                lyricsfile: 6,
-                instrumental: 7,
-            },
-            ..PluginConfig::default()
-        };
-
-        for (kind, expected) in [
-            (LyricsKind::Plain, 1),
-            (LyricsKind::Lrc, 2),
-            (LyricsKind::Elrc, 3),
-            (LyricsKind::Ttml, 4),
-            (LyricsKind::Srt, 5),
-            (LyricsKind::Lyricsfile, 6),
-            (LyricsKind::Instrumental, 7),
-        ] {
-            check_cache_ttl(&config, kind, expected);
+    fn empty_extensions_are_rejected() {
+        for raw in [".", "...", "///", "  "] {
+            check_extension(raw, None);
         }
     }
 
     #[test]
-    fn synced_formats_are_written_under_their_own_names() {
-        let config = PluginConfig::default();
-
-        for (kind, expected) in [
-            (LyricsKind::Lrc, "lrc"),
-            (LyricsKind::Elrc, "elrc"),
-            (LyricsKind::Ttml, "ttml"),
-            (LyricsKind::Srt, "srt"),
-            (LyricsKind::Lyricsfile, "yml"),
-        ] {
-            assert_eq!(
-                config.extension_for(kind),
-                expected,
-                "extension for {kind:?}"
-            );
-        }
+    fn synced_formats_have_fixed_file_extensions() {
+        check_file_extension(LyricsKind::Lrc, "lrc");
+        check_file_extension(LyricsKind::Elrc, "elrc");
+        check_file_extension(LyricsKind::Ttml, "ttml");
+        check_file_extension(LyricsKind::Srt, "srt");
+        check_file_extension(LyricsKind::Lyricsfile, "yml");
     }
 
     #[test]
-    fn plain_and_instrumental_are_written_under_the_configured_extensions() {
-        let config = PluginConfig {
-            plain_extension: "text".to_string(),
-            instrumental_extension: "inst".to_string(),
-            ..PluginConfig::default()
+    fn plain_and_instrumental_file_extensions_are_configurable() {
+        check_file_extension(LyricsKind::Plain, "text");
+        check_file_extension(LyricsKind::Instrumental, "inst");
+    }
+
+    #[test]
+    fn max_ttl_fits_a_go_duration() {
+        let max_hours = *CACHE_TTL_RANGE.end();
+        assert!(
+            max_hours.checked_mul(3_600_000_000_000).is_some(),
+            "{max_hours}h overflows a Go duration"
+        );
+    }
+
+    #[test]
+    fn each_format_has_its_own_ttl() {
+        let ttls = CacheTtls {
+            plain: 1,
+            lrc: 2,
+            elrc: 3,
+            ttml: 4,
+            srt: 5,
+            lyricsfile: 6,
+            instrumental: 7,
         };
 
-        assert_eq!(config.extension_for(LyricsKind::Plain), "text");
-        assert_eq!(config.extension_for(LyricsKind::Instrumental), "inst");
+        check_ttl(ttls, LyricsKind::Plain, 1);
+        check_ttl(ttls, LyricsKind::Lrc, 2);
+        check_ttl(ttls, LyricsKind::Elrc, 3);
+        check_ttl(ttls, LyricsKind::Ttml, 4);
+        check_ttl(ttls, LyricsKind::Srt, 5);
+        check_ttl(ttls, LyricsKind::Lyricsfile, 6);
+        check_ttl(ttls, LyricsKind::Instrumental, 7);
     }
 
     #[test]
-    fn extensions_lose_their_leading_dots_and_padding() {
-        for (raw, expected) in [
-            ("lrc", "lrc"),
-            (".lrc", "lrc"),
-            ("...lrc", "lrc"),
-            ("  .txt  ", "txt"),
-            (".", ""),
-        ] {
-            check_extension(raw, expected);
-        }
+    fn a_uniform_ttl_covers_every_format() {
+        let ttls = CacheTtls::uniform(168);
+
+        check_ttl(ttls, LyricsKind::Plain, 168);
+        check_ttl(ttls, LyricsKind::Lrc, 168);
+        check_ttl(ttls, LyricsKind::Elrc, 168);
+        check_ttl(ttls, LyricsKind::Ttml, 168);
+        check_ttl(ttls, LyricsKind::Srt, 168);
+        check_ttl(ttls, LyricsKind::Lyricsfile, 168);
+        check_ttl(ttls, LyricsKind::Instrumental, 168);
     }
 
     #[test]
-    fn an_extension_can_never_carry_a_path() {
-        for raw in ["txt/../../evil", "../../etc/passwd", r"txt\..\evil", "a:b"] {
-            let extension = normalize_extension(raw);
-
-            assert!(
-                !extension.contains(['/', '\\', ':']),
-                "{raw:?} left separators in {extension:?}"
-            );
-        }
-
-        check_extension("///", "");
+    fn synced_formats_are_cached_longer_by_default() {
+        check_cached_longer(LyricsKind::Ttml, LyricsKind::Lrc);
+        check_cached_longer(LyricsKind::Elrc, LyricsKind::Lrc);
+        check_cached_longer(LyricsKind::Lrc, LyricsKind::Plain);
     }
 
     #[test]
-    fn enabled_lyrics_types_are_accepted() {
-        let priority = [LyricsKind::Ttml, LyricsKind::Lrc];
-        check_accepted(&priority, Lyrics::Ttml(String::new()), true);
-        check_accepted(&priority, Lyrics::Lrc(String::new()), true);
+    fn enabled_formats_are_accepted() {
+        let enabled = [LyricsKind::Ttml, LyricsKind::Lrc];
+        check_accepted(&enabled, &Lyrics::Ttml(String::new()), true);
+        check_accepted(&enabled, &Lyrics::Lrc(String::new()), true);
     }
 
     #[test]
-    fn disabled_lyrics_types_are_not_accepted() {
-        let priority = [LyricsKind::Ttml];
-        check_accepted(&priority, Lyrics::Lrc(String::new()), false);
-        check_accepted(&priority, Lyrics::Plain(String::new()), false);
+    fn disabled_formats_are_rejected() {
+        let enabled = [LyricsKind::Ttml];
+        check_accepted(&enabled, &Lyrics::Lrc(String::new()), false);
+        check_accepted(&enabled, &Lyrics::Plain(String::new()), false);
     }
 
     #[test]
     fn instrumental_is_always_accepted() {
-        check_accepted(&[LyricsKind::Ttml], Lyrics::Instrumental, true);
-        check_accepted(&[], Lyrics::Instrumental, true);
+        check_accepted(&[LyricsKind::Ttml], &Lyrics::Instrumental, true);
+        check_accepted(&[], &Lyrics::Instrumental, true);
     }
 }

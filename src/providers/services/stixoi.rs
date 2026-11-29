@@ -2,7 +2,7 @@ use crate::providers::ExtraTrackInfo;
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
@@ -81,8 +81,7 @@ impl Stixoi {
 
         match response.status {
             200 => extract_song_ids(&response.text()),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the search")),
+            _ => Err(response.error("the search")),
         }
     }
 
@@ -95,8 +94,7 @@ impl Stixoi {
         match response.status {
             200 => parse_song_page(&response.text(), id),
             404 => Ok(None),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the song page")),
+            _ => Err(response.error("the song page")),
         }
     }
 }

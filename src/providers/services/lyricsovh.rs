@@ -2,7 +2,7 @@ use crate::providers::ExtraTrackInfo;
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
@@ -43,9 +43,8 @@ impl LyricsOvh {
 
         match response.status {
             200 => response.json("get").map(Some),
-            429 => Err(response.rate_limited()),
             404 => Ok(None),
-            _ => Err(response.unexpected_status("lyrics.ovh")),
+            _ => Err(response.error("lyrics.ovh")),
         }
     }
 }

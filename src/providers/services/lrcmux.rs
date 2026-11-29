@@ -3,7 +3,7 @@ use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
     format::{elrc, lrc},
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{self, Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
@@ -122,8 +122,7 @@ impl Lrcmux {
                 Ok(Some(response))
             }
             404 => Ok(None),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("lrcmux")),
+            _ => Err(response.error("lrcmux")),
         }
     }
 }

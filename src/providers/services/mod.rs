@@ -57,7 +57,7 @@ impl ChineseTranslation {
         }
 
         match translation() {
-            Some(lrc) => lyrics.translation(lrc, Self::LANG.to_string()),
+            Some(lrc) => lyrics.with_translation(lrc, Self::LANG.to_string()),
             None => lyrics,
         }
     }

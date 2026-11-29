@@ -4,9 +4,10 @@
 use crate::config::{PluginConfig, ProviderParams};
 use crate::ext::TrackInfoExt;
 use crate::format::{elrc, lrc};
-use crate::providers::error::{ProviderError, ProviderResult};
 use crate::providers::http::Http;
-use crate::providers::{ExtraTrackInfo, LyricsProvider, ProviderLyrics};
+use crate::providers::{
+    ExtraTrackInfo, LyricsProvider, ProviderError, ProviderLyrics, ProviderResult,
+};
 use crate::types::{Lyrics, LyricsKind, Word};
 use extism_pdk::info;
 use nd_pdk::{host::cache, lyrics::TrackInfo};
@@ -197,7 +198,7 @@ impl Deezer {
 
         match response.status {
             200 => {
-                let parsed: ProviderResult<DeezerTrackResponse> = response.json("the track");
+                let parsed: ProviderResult<DeezerTrackResponse> = response.json("isrc lookup");
                 if let Ok(parsed) = parsed {
                     if let Some(error) = parsed.error {
                         return if error.is_no_data() {
@@ -211,8 +212,8 @@ impl Deezer {
                     Ok(None)
                 }
             }
-            403 | 429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the isrc lookup")),
+            403 => Err(response.rate_limited()),
+            _ => Err(response.error("the isrc lookup")),
         }
     }
 
@@ -224,9 +225,9 @@ impl Deezer {
             .send()?;
 
         let parsed: DeezerSearchResponse = match response.status {
-            200 => response.json("the search")?,
-            403 | 429 => return Err(response.rate_limited()),
-            _ => return Err(response.unexpected_status("the search")),
+            200 => response.json("search")?,
+            403 => return Err(response.rate_limited()),
+            _ => return Err(response.error("the search")),
         };
 
         if let Some(error) = parsed.error
@@ -263,14 +264,10 @@ impl Deezer {
             .send()
             .map_err(LookupError::Other)?;
 
-        if response.status == 429 || response.status == 403 {
-            return Err(LookupError::Other(response.rate_limited()));
-        }
-
-        if response.status != 200 {
-            return Err(LookupError::Other(
-                response.unexpected_status("the lyrics endpoint"),
-            ));
+        match response.status {
+            200 => {}
+            403 => return Err(LookupError::Other(response.rate_limited())),
+            _ => return Err(LookupError::Other(response.error("the lyrics endpoint"))),
         }
 
         let parsed: DeezerLyricsResponse = response
@@ -397,8 +394,8 @@ fn fetch_token() -> ProviderResult<String> {
     let response = Http::get(AUTH_URL).browser().send()?;
     let parsed: DeezerAuthResponse = match response.status {
         200 => response.json("deezer auth")?,
-        403 | 429 => return Err(response.rate_limited()),
-        _ => return Err(response.unexpected_status("the auth endpoint")),
+        403 => return Err(response.rate_limited()),
+        _ => return Err(response.error("the auth endpoint")),
     };
     Ok(parsed.jwt)
 }
@@ -451,7 +448,7 @@ fn parse_lyrics(lyrics: LyricsData, translation_language: Option<&str>) -> Optio
         let lrc = ProviderLyrics::from(Lyrics::Lrc(out.join("\n")));
         return if has_translation {
             Some(
-                lrc.translation(
+                lrc.with_translation(
                     translated
                         .iter()
                         .filter_map(Option::as_deref)
@@ -512,7 +509,7 @@ fn word_synced_lyrics(
         })
         .collect();
 
-    elrc.translation(translation.join("\n"), translation_language.to_string())
+    elrc.with_translation(translation.join("\n"), translation_language.to_string())
 }
 
 fn median<I>(i: I) -> u64

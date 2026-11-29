@@ -4,7 +4,7 @@ use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
     format::lrc,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use extism_pdk::info;
@@ -98,8 +98,7 @@ impl NetEase {
 
         match response.status {
             200 => response.json("search"),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the search endpoint")),
+            _ => Err(response.error("the search endpoint")),
         }
     }
 
@@ -115,9 +114,8 @@ impl NetEase {
             .send()?;
 
         match response.status {
-            200 => response.json("the lyrics"),
-            429 => Err(response.rate_limited()),
-            _ => Err(response.unexpected_status("the lyrics endpoint")),
+            200 => response.json("lyrics"),
+            _ => Err(response.error("the lyrics endpoint")),
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::providers::{ExtraTrackInfo, TrackInfo};
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
-    providers::{LyricsProvider, ProviderLyrics, ProviderResult, error::ProviderError, http::Http},
+    providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
 use extism_pdk::info;
@@ -191,15 +191,10 @@ impl AppleMusic {
             .send()?;
 
         let parsed: SongData = match response.status {
-            200 => response.json("songs by isrc")?,
+            200 => response.json("isrc lookup")?,
             s if is_unauthorized(s) => return Err(LookupError::Unauthorized),
             404 => return Ok(None),
-            429 => return Err(LookupError::Fatal(response.rate_limited())),
-            _ => {
-                return Err(LookupError::Fatal(
-                    response.unexpected_status("songs by isrc"),
-                ));
-            }
+            _ => return Err(LookupError::Fatal(response.error("the isrc lookup"))),
         };
 
         Ok(Some(parsed.data))
@@ -221,8 +216,7 @@ impl AppleMusic {
         let parsed: SearchResponse = match response.status {
             200 => response.json("search")?,
             s if is_unauthorized(s) => return Err(LookupError::Unauthorized),
-            429 => return Err(LookupError::Fatal(response.rate_limited())),
-            _ => return Err(LookupError::Fatal(response.unexpected_status("the search"))),
+            _ => return Err(LookupError::Fatal(response.error("the search"))),
         };
 
         Ok(parsed
@@ -249,12 +243,7 @@ impl AppleMusic {
             200 => response.json("lyrics")?,
             404 => return Ok(None),
             s if is_unauthorized(s) => return Err(LookupError::Unauthorized),
-            429 => return Err(LookupError::Fatal(response.rate_limited())),
-            _ => {
-                return Err(LookupError::Fatal(
-                    response.unexpected_status("the lyrics endpoint"),
-                ));
-            }
+            _ => return Err(LookupError::Fatal(response.error("the lyrics endpoint"))),
         };
 
         let ttml = parsed
@@ -475,9 +464,7 @@ mod tests {
         script: Option<&str>,
         expected: &str,
     ) {
-        let url = lyrics_request(storefront, "123", translation_language, script)
-            .url()
-            .unwrap();
+        let url = lyrics_request(storefront, "123", translation_language, script).url();
 
         assert_eq!(
             url, expected,

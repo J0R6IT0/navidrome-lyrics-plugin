@@ -25,6 +25,8 @@ struct Hit {
     artist: String,
     #[serde(default)]
     album: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
     duration: Option<f32>,
 }
 
@@ -108,8 +110,102 @@ fn matches(track: &TrackInfo, cfg: &PluginConfig, hit: &Hit) -> bool {
     hit.duration.is_some_and(|d| {
         Duration::try_from_secs_f32(d)
             .is_ok_and(|d| track.matches_duration(d, cfg.duration_tolerance))
-    }) && artist_matches(track, &hit.artist)
+    }) && hit
+        .title
+        .as_deref()
+        .is_none_or(|title| titles_match(&track.title, title))
+        && artist_matches(track, &hit.artist)
         && (!cfg.require_album_match || track.matches_album(hit.album.as_deref().unwrap_or("")))
+}
+
+/// Compares the result title with the track title, ignoring the noise around
+/// them: bracketed annotations such as "(feat. ...)" or "[Remastered]", a dash
+/// suffix, case and punctuation.
+///
+/// Without this a result is accepted on duration and artist alone, so a search
+/// that returns a different song by the same artist (or a cover with a similar
+/// length) still wins.
+fn titles_match(track_title: &str, hit_title: &str) -> bool {
+    let mine = normalize_title(track_title);
+    let theirs = normalize_title(hit_title);
+
+    // A result without a usable title cannot be rejected, or providers that
+    // omit the field would stop matching altogether.
+    mine.is_empty()
+        || theirs.is_empty()
+        || mine == theirs
+        || mine.contains(&theirs)
+        || theirs.contains(&mine)
+}
+
+fn normalize_title(title: &str) -> String {
+    let mut without_brackets = String::with_capacity(title.len());
+    let mut depth = 0u32;
+
+    for c in title.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => without_brackets.push(c),
+            _ => {}
+        }
+    }
+
+    without_brackets
+        .split_whitespace()
+        .take_while(|word| !matches!(*word, "-" | "‐" | "‒" | "–" | "—" | "―"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[track_caller]
+    fn check(mine: &str, theirs: &str, expected: bool) {
+        assert_eq!(titles_match(mine, theirs), expected, "{mine:?} vs {theirs:?}");
+    }
+
+    #[test]
+    fn case_and_spacing_do_not_matter() {
+        check("Off the Grid", "Off The Grid", true);
+        check("FATHER", "FATHER", true);
+    }
+
+    #[test]
+    fn annotations_do_not_matter() {
+        check("Off the Grid", "Off the Grid (feat. Playboi Carti)", true);
+        check("Song", "Song [Remastered 2020]", true);
+        check("Song", "Song - Live", true);
+    }
+
+    #[test]
+    fn different_songs_do_not_match() {
+        check("FATHER", "Waves", false);
+        check("PABLO", "Waves", false);
+    }
+
+    #[test]
+    fn a_missing_title_never_rejects() {
+        check("FATHER", "", true);
+    }
+
+    #[test]
+    fn a_title_containing_the_other_matches() {
+        check(
+            "Father Stretch My Hands",
+            "Father Stretch My Hands, Pt. 1",
+            true,
+        );
+    }
 }
 
 fn artist_matches(track: &TrackInfo, artist: &str) -> bool {

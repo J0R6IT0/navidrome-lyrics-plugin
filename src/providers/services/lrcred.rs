@@ -35,14 +35,7 @@ impl LrcRed {
         Box::new(Self)
     }
 
-    fn search(&self, track: &TrackInfo) -> ProviderResult<Vec<Hit>> {
-        let query = match track.first_artist() {
-            Some(artist) => format!("{} {}", artist, track.clean_title()),
-            None => track.clean_title(),
-        }
-        // Search misses words with an apostrophe inside, like "don't".
-        .replace(APOSTROPHES, "");
-
+    fn search(&self, query: &str) -> ProviderResult<Vec<Hit>> {
         let response = Http::get(format!("{BASE_URL}/search.json"))
             .param("q", query)
             .send()?;
@@ -83,6 +76,100 @@ impl LrcRed {
     }
 }
 
+/// Candidate search queries for a track, most specific first.
+///
+/// Providers may index a release under a different artist name than the local
+/// tags (a stage name instead of the credited name, for example), so a single
+/// `artist title` query can miss even when the exact recording is present. The
+/// ladder keeps the specific query first and only widens it when that query
+/// returns no matching hit.
+fn queries(track: &TrackInfo) -> Vec<String> {
+    let title = track.clean_title();
+    let mut queries = Vec::new();
+
+    if let Some(artist) = track.first_artist() {
+        push_query(&mut queries, format!("{artist} {title}"));
+    }
+
+    push_query(&mut queries, title.clone());
+
+    if !track.album.trim().is_empty() {
+        push_query(&mut queries, format!("{title} {}", track.album.trim()));
+    }
+
+    queries
+}
+
+fn push_query(queries: &mut Vec<String>, query: String) {
+    // Search misses words with an apostrophe inside, like "don't".
+    let query = query.replace(APOSTROPHES, "");
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    if !query.is_empty() && !queries.contains(&query) {
+        queries.push(query);
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    use nd_pdk::types::ArtistRef;
+
+    fn track(artists: &[&str], title: &str, album: &str) -> TrackInfo {
+        TrackInfo {
+            title: title.to_string(),
+            album: album.to_string(),
+            artists: artists
+                .iter()
+                .map(|name| ArtistRef {
+                    name: name.to_string(),
+                    ..ArtistRef::default()
+                })
+                .collect(),
+            ..TrackInfo::default()
+        }
+    }
+
+    #[track_caller]
+    fn check_queries(track: TrackInfo, expected: &[&str]) {
+        assert_eq!(queries(&track), expected, "title {:?}", track.title);
+    }
+
+    #[test]
+    fn the_most_specific_query_comes_first() {
+        check_queries(
+            track(&["Ye"], "FATHER (feat. Travis Scott)", "BULLY"),
+            &["Ye FATHER", "FATHER", "FATHER BULLY"],
+        );
+    }
+
+    #[test]
+    fn a_missing_artist_still_yields_a_title_query() {
+        check_queries(
+            track(&[], "Off the Grid", "Donda"),
+            &["Off the Grid", "Off the Grid Donda"],
+        );
+    }
+
+    #[test]
+    fn an_album_query_is_skipped_without_an_album() {
+        check_queries(track(&["Ye"], "FATHER", "  "), &["Ye FATHER", "FATHER"]);
+    }
+
+    #[test]
+    fn apostrophes_are_stripped_from_every_query() {
+        check_queries(
+            track(&["Guns N' Roses"], "Don't Cry", ""),
+            &["Guns N Roses Dont Cry", "Dont Cry"],
+        );
+    }
+
+    #[test]
+    fn duplicate_queries_are_dropped() {
+        check_queries(track(&[], "FATHER", ""), &["FATHER"]);
+    }
+}
+
 impl LyricsProvider for LrcRed {
     fn supported_kinds(&self) -> &'static [LyricsKind] {
         &[LyricsKind::Ttml, LyricsKind::Lyricsfile, LyricsKind::Lrc]
@@ -93,14 +180,18 @@ impl LyricsProvider for LrcRed {
         track: &TrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
-        match self
-            .search(track)?
-            .into_iter()
-            .find(|hit| matches(track, cfg, hit))
-        {
-            Some(hit) => Ok(self.fetch_file(&hit.isrc, cfg)?.map(Into::into)),
-            None => Ok(None),
+        for query in queries(track) {
+            let hit = self
+                .search(&query)?
+                .into_iter()
+                .find(|hit| matches(track, cfg, hit));
+
+            if let Some(hit) = hit {
+                return Ok(self.fetch_file(&hit.isrc, cfg)?.map(Into::into));
+            }
         }
+
+        Ok(None)
     }
 }
 

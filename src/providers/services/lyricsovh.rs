@@ -10,11 +10,6 @@ use serde::Deserialize;
 
 const DEFAULT_BASE_URL: &str = "https://api.lyrics.ovh";
 
-#[derive(Debug, Deserialize)]
-struct ApiResponse {
-    lyrics: String,
-}
-
 pub struct LyricsOvh {
     base_url: String,
 }
@@ -24,24 +19,6 @@ impl LyricsOvh {
         Box::new(Self {
             base_url: params.base_url(DEFAULT_BASE_URL),
         })
-    }
-
-    fn get(&self, track: &TrackInfo) -> ProviderResult<Option<ApiResponse>> {
-        let encode = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
-        let url = format!(
-            "{}/v1/{}/{}",
-            self.base_url,
-            encode(track.first_artist().unwrap_or_default()),
-            encode(&track.title)
-        );
-
-        let response = Http::get(url).send()?;
-
-        match response.status {
-            200 => response.json("get").map(Some),
-            404 => Ok(None),
-            _ => Err(response.error("lyrics.ovh")),
-        }
     }
 }
 
@@ -59,12 +36,30 @@ impl LyricsProvider for LyricsOvh {
         track: &TrackInfo,
         _cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
-        if !track.has_artist() {
+        let Some(artist) = track.first_artist() else {
             return Err(ProviderError::other("track has no artist"));
-        }
+        };
 
-        Ok(self
-            .get(track)?
-            .map(|response| Lyrics::Plain(response.lyrics).into()))
+        let url = format!(
+            "{}/v1/{}/{}",
+            self.base_url,
+            utf8_percent_encode(artist, NON_ALPHANUMERIC),
+            utf8_percent_encode(&track.title, NON_ALPHANUMERIC),
+        );
+        let response = Http::get(url).send()?;
+
+        match response.status {
+            200 => {
+                let found: LyricsResponse = response.json("lyrics")?;
+                Ok(Some(Lyrics::Plain(found.lyrics).into()))
+            }
+            400 | 404 => Ok(None),
+            _ => Err(response.error("the lyrics endpoint")),
+        }
     }
+}
+
+#[derive(Deserialize)]
+struct LyricsResponse {
+    lyrics: String,
 }

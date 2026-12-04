@@ -2,25 +2,16 @@ use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
     providers::{LyricsProvider, ProviderLyrics, ProviderResult, http::Http},
-    types::{Lyrics, LyricsKind},
+    types::{Lyrics, LyricsKind, SyncLevel},
 };
 use nd_pdk::lyrics::TrackInfo;
 use serde::Deserialize;
-use std::time::Duration;
+use std::{ops::RangeInclusive, time::Duration};
 
 const DEFAULT_BASE_URL: &str = "https://lrclib.net";
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Record {
-    synced_lyrics: Option<String>,
-    plain_lyrics: Option<String>,
-    #[serde(default)]
-    lyricsfile: Option<String>,
-    duration: Option<f32>,
-    #[serde(default)]
-    instrumental: bool,
-}
+/// LRCLIB lookup rejects durations outside of this range.
+const GET_DURATION_SECS: RangeInclusive<u64> = 1..=3600;
 
 pub struct Lrclib {
     base_url: String,
@@ -33,52 +24,22 @@ impl Lrclib {
         })
     }
 
-    fn get(&self, track: &TrackInfo, cfg: &PluginConfig) -> ProviderResult<Option<Record>> {
-        let clean_title = track.clean_title();
-        let album = Some(track.album.as_str());
-
-        let mut attempts: Vec<(&str, Option<&str>)> = vec![(&track.title, album)];
-
-        if !cfg.require_album_match {
-            attempts.push((&track.title, None));
-            attempts.push((clean_title.as_str(), None));
+    fn get(&self, track: &TrackInfo) -> ProviderResult<Option<Record>> {
+        let duration = track.duration().as_secs();
+        if !GET_DURATION_SECS.contains(&duration) {
+            return Ok(None);
         }
 
-        for (title, album) in attempts {
-            match self.try_get(track, title, album)? {
-                Some(record)
-                    if record.duration.is_some_and(|d| {
-                        Duration::try_from_secs_f32(d)
-                            .is_ok_and(|d| track.matches_duration(d, cfg.duration_tolerance))
-                    }) =>
-                {
-                    return Ok(Some(record));
-                }
-                _ => continue,
-            }
-        }
-        Ok(None)
-    }
-
-    fn try_get(
-        &self,
-        track: &TrackInfo,
-        title: &str,
-        album: Option<&str>,
-    ) -> ProviderResult<Option<Record>> {
-        let mut request = Http::get(format!("{}/api/get", self.base_url))
+        let response = Http::get(format!("{}/api/get", self.base_url))
             .param("artist_name", track.all_artists(" "))
-            .param("track_name", title)
-            .param("duration", track.duration().as_secs().to_string());
+            .param("track_name", &track.title)
+            .param("album_name", &track.album)
+            .param("duration", duration.to_string())
+            .send()?;
 
-        if let Some(album) = album {
-            request = request.param("album_name", album);
-        }
-
-        let response = request.send()?;
         match response.status {
             200 => response.json("get").map(Some),
-            404 | 503 => Ok(None),
+            404 => Ok(None),
             _ => Err(response.error("the get endpoint")),
         }
     }
@@ -89,7 +50,7 @@ impl Lrclib {
             .param("artist_name", track.first_artist().unwrap_or_default());
 
         if cfg.require_album_match {
-            request = request.param("album_name", track.album.as_str());
+            request = request.param("album_name", &track.album);
         }
 
         let response = request.send()?;
@@ -114,255 +75,280 @@ impl LyricsProvider for Lrclib {
         track: &TrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
-        let preferred = preferred_over_plain(cfg);
-
-        let plain_fallback = match self
-            .get(track, cfg)?
-            .and_then(|record| pick_text(record, cfg))
-        {
-            Some(plain @ Lyrics::Plain(_)) if !preferred.is_empty() => Some(plain),
-            Some(lyrics) => return Ok(Some(lyrics.into())),
-            None => None,
-        };
-
-        let found = self
-            .search(track, cfg)?
-            .into_iter()
-            .filter(|record| {
-                record.duration.is_some_and(|d| {
-                    Duration::try_from_secs_f32(d)
-                        .is_ok_and(|d| track.matches_duration(d, cfg.duration_tolerance))
-                })
-            })
-            .find_map(|record| match plain_fallback {
-                // This branch does not check if a record is instrumental since
-                // having a plain fallback means the track does have lyrics.
-                Some(_) => pick_kinds(record, &preferred),
-                None => pick_text(record, cfg),
-            });
-
-        Ok(found.or(plain_fallback).map(Into::into))
+        let exact = self.get(track)?;
+        let lyrics = pick_lyrics(track, cfg, exact, || self.search(track, cfg))?;
+        Ok(lyrics.map(Into::into))
     }
 }
 
-fn pick_text(record: Record, cfg: &PluginConfig) -> Option<Lyrics> {
-    if record.instrumental {
-        return Some(Lyrics::Instrumental);
-    }
+fn pick_lyrics(
+    track: &TrackInfo,
+    cfg: &PluginConfig,
+    exact: Option<Record>,
+    search: impl FnOnce() -> ProviderResult<Vec<Record>>,
+) -> ProviderResult<Option<Lyrics>> {
+    let order = &cfg.lyrics_type_priority;
+    let lyrics = |record: Record| {
+        let duration = Duration::try_from_secs_f32(record.duration?).ok()?;
+        if !track.matches_duration(duration, cfg.duration_tolerance) {
+            return None;
+        }
+        record.into_lyrics(order)
+    };
 
-    pick_kinds(record, &cfg.lyrics_type_priority)
+    let exact = exact.and_then(lyrics);
+    let synced_only = match &exact {
+        None => false,
+        Some(found) if is_unsynced(found) && prefers_synced(order) => true,
+        Some(_) => return Ok(exact),
+    };
+
+    let found = search()?
+        .into_iter()
+        .filter_map(lyrics)
+        .find(|found| !synced_only || found.sync_level() != SyncLevel::Plain);
+    Ok(found.or(exact))
 }
 
-fn pick_kinds(record: Record, order: &[LyricsKind]) -> Option<Lyrics> {
-    let nonblank = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
-    let mut synced = nonblank(record.synced_lyrics);
-    let mut plain = nonblank(record.plain_lyrics);
-    let mut lyricsfile = nonblank(record.lyricsfile);
-
-    order.iter().find_map(|kind| match kind {
-        LyricsKind::Lrc => synced.take().map(Lyrics::Lrc),
-        LyricsKind::Plain => plain.take().map(Lyrics::Plain),
-        LyricsKind::Lyricsfile => lyricsfile.take().map(Lyrics::Lyricsfile),
-        _ => None,
-    })
+fn is_unsynced(lyrics: &Lyrics) -> bool {
+    !matches!(lyrics, Lyrics::Instrumental) && lyrics.sync_level() == SyncLevel::Plain
 }
 
-fn preferred_over_plain(cfg: &PluginConfig) -> Vec<LyricsKind> {
-    cfg.lyrics_type_priority
+fn prefers_synced(order: &[LyricsKind]) -> bool {
+    order
         .iter()
-        .take_while(|&&k| k != LyricsKind::Plain)
-        .copied()
-        .filter(|k| matches!(k, LyricsKind::Lrc | LyricsKind::Lyricsfile))
-        .collect()
+        .take_while(|&&kind| kind != LyricsKind::Plain)
+        .any(|kind| matches!(kind, LyricsKind::Lrc | LyricsKind::Lyricsfile))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    synced_lyrics: Option<String>,
+    plain_lyrics: Option<String>,
+    lyricsfile: Option<String>,
+    duration: Option<f32>,
+    #[serde(default)]
+    instrumental: bool,
+}
+
+impl Record {
+    fn into_lyrics(self, order: &[LyricsKind]) -> Option<Lyrics> {
+        if self.instrumental {
+            return Some(Lyrics::Instrumental);
+        }
+
+        let nonblank = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
+        let mut synced = nonblank(self.synced_lyrics);
+        let mut plain = nonblank(self.plain_lyrics);
+        let mut lyricsfile = nonblank(self.lyricsfile);
+
+        order.iter().find_map(|kind| match kind {
+            LyricsKind::Lrc => synced.take().map(Lyrics::Lrc),
+            LyricsKind::Plain => plain.take().map(Lyrics::Plain),
+            LyricsKind::Lyricsfile => lyricsfile.take().map(Lyrics::Lyricsfile),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use LyricsKind::{Lrc, Lyricsfile, Plain, Srt, Ttml};
+    use serde_json::json;
 
-    const SYNCED: &str = "[00:00.00] Hello";
-    const PLAIN: &str = "Hello";
-    const LYRICSFILE: &str = "version: 1.0\nlines: []";
+    const DURATION: f32 = 180.0;
 
-    fn full_record() -> Record {
-        Record {
-            synced_lyrics: Some(SYNCED.to_string()),
-            plain_lyrics: Some(PLAIN.to_string()),
-            lyricsfile: Some(LYRICSFILE.to_string()),
-            duration: Some(180.0),
-            ..Record::default()
-        }
+    fn synced(source: &str) -> Record {
+        record(json!({
+            "duration": DURATION,
+            "plainLyrics": source,
+            "syncedLyrics": format!("[00:01.00] {source}"),
+            "lyricsfile": format!(
+                "version: '1.0'\nlines:\n- text: {source}\n  start_ms: 1000\nplain: |-\n  {source}\n"
+            ),
+        }))
+    }
+
+    fn unsynced(source: &str) -> Record {
+        record(json!({
+            "duration": DURATION,
+            "plainLyrics": source,
+            "syncedLyrics": null,
+            "lyricsfile": format!("version: '1.0'\nlines: []\nplain: |-\n  {source}\n"),
+        }))
+    }
+
+    fn instrumental() -> Record {
+        record(json!({
+            "duration": DURATION,
+            "instrumental": true,
+            "plainLyrics": null,
+            "syncedLyrics": null,
+            "lyricsfile": "version: '1.0'\nmetadata:\n  instrumental: true\nlines: []\n",
+        }))
+    }
+
+    fn record(json: serde_json::Value) -> Record {
+        serde_json::from_value(json).unwrap()
     }
 
     #[track_caller]
-    fn check_pick(record: Record, priority: &[LyricsKind], expected: Option<Lyrics>) {
+    fn check(
+        order: &[LyricsKind],
+        exact: Option<Record>,
+        search: Option<Vec<Record>>,
+        expected: &str,
+    ) {
+        let track = TrackInfo {
+            duration: DURATION,
+            ..TrackInfo::default()
+        };
         let cfg = PluginConfig {
-            lyrics_type_priority: priority.to_vec(),
+            lyrics_type_priority: order.to_vec(),
             ..PluginConfig::default()
         };
-        let described = format!("{record:?} with {priority:?}");
 
-        assert_eq!(pick_text(record, &cfg), expected, "{described}");
-    }
+        let picked = pick_lyrics(&track, &cfg, exact, || {
+            Ok(search.expect("searched although the exact match was enough"))
+        });
 
-    #[track_caller]
-    fn check_kinds(record: Record, order: &[LyricsKind], expected: Option<Lyrics>) {
-        let described = format!("{record:?} with {order:?}");
-
-        assert_eq!(pick_kinds(record, order), expected, "{described}");
-    }
-
-    #[track_caller]
-    fn check_preferred(priority: &[LyricsKind], expected: &[LyricsKind]) {
-        let cfg = PluginConfig {
-            lyrics_type_priority: priority.to_vec(),
-            ..PluginConfig::default()
+        let actual = match picked.unwrap() {
+            None => "none".to_string(),
+            Some(Lyrics::Instrumental) => "instrumental".to_string(),
+            Some(lyrics) => {
+                let text = lyrics.content().unwrap();
+                let source = if text.contains("search") {
+                    "search"
+                } else {
+                    "exact"
+                };
+                format!("{} {source}", lyrics.kind().slug())
+            }
         };
+        assert_eq!(actual, expected);
+    }
 
-        assert_eq!(
-            preferred_over_plain(&cfg),
-            expected,
-            "priority {priority:?}"
+    #[test]
+    fn synced_match_skips_search() {
+        check(&[Lrc, Plain], Some(synced("exact")), None, "lrc exact");
+        check(
+            &[Lyricsfile, Lrc],
+            Some(synced("exact")),
+            None,
+            "lyricsfile exact",
         );
     }
 
     #[test]
-    fn highest_priority_format_available_wins() {
-        check_pick(
-            full_record(),
-            &[LyricsKind::Lrc, LyricsKind::Plain],
-            Some(Lyrics::Lrc(SYNCED.to_string())),
+    fn instrumental_match_skips_search() {
+        check(&[Lrc, Plain], Some(instrumental()), None, "instrumental");
+    }
+
+    #[test]
+    fn search_upgrades_unsynced_match() {
+        let search = || Some(vec![unsynced("search"), synced("search")]);
+
+        check(
+            &[Lrc, Plain],
+            Some(unsynced("exact")),
+            search(),
+            "lrc search",
         );
-        check_pick(
-            full_record(),
-            &[LyricsKind::Lyricsfile, LyricsKind::Lrc],
-            Some(Lyrics::Lyricsfile(LYRICSFILE.to_string())),
+        check(
+            &[Lyricsfile, Plain],
+            Some(unsynced("exact")),
+            search(),
+            "lyricsfile search",
         );
-        check_pick(
-            full_record(),
-            &[LyricsKind::Plain, LyricsKind::Lrc],
-            Some(Lyrics::Plain(PLAIN.to_string())),
+        check(
+            &[Lyricsfile],
+            Some(unsynced("exact")),
+            search(),
+            "lyricsfile search",
         );
-        check_pick(
-            Record {
-                plain_lyrics: Some(PLAIN.to_string()),
-                ..Record::default()
-            },
-            &[LyricsKind::Lrc, LyricsKind::Plain],
-            Some(Lyrics::Plain(PLAIN.to_string())),
+    }
+
+    #[test]
+    fn unsynced_match_is_the_fallback() {
+        let search = || Some(vec![unsynced("search"), instrumental()]);
+
+        check(
+            &[Lrc, Plain],
+            Some(unsynced("exact")),
+            search(),
+            "plain exact",
         );
-        check_pick(
-            Record::default(),
-            &[LyricsKind::Lrc, LyricsKind::Plain],
+        check(
+            &[Lyricsfile, Plain],
+            Some(unsynced("exact")),
+            search(),
+            "lyricsfile exact",
+        );
+    }
+
+    #[test]
+    fn plain_first_skips_search() {
+        check(&[Plain, Lrc], Some(unsynced("exact")), None, "plain exact");
+        check(
+            &[Ttml, Plain, Lyricsfile],
+            Some(unsynced("exact")),
             None,
+            "plain exact",
         );
-        check_pick(full_record(), &[LyricsKind::Ttml, LyricsKind::Srt], None);
+    }
+
+    #[test]
+    fn first_search_hit_wins() {
+        check(
+            &[Lrc, Plain],
+            None,
+            Some(vec![unsynced("search"), synced("search")]),
+            "plain search",
+        );
+        check(
+            &[Lrc, Plain],
+            None,
+            Some(vec![instrumental()]),
+            "instrumental",
+        );
+        check(&[Lrc, Plain], None, Some(vec![]), "none");
+    }
+
+    #[test]
+    fn wrong_durations_are_skipped() {
+        let lasting = |duration| Record {
+            duration,
+            ..synced("exact")
+        };
+
+        check(
+            &[Lrc],
+            Some(lasting(Some(DURATION + 10.0))),
+            Some(vec![lasting(None), lasting(Some(-1.0)), synced("search")]),
+            "lrc search",
+        );
+    }
+
+    #[test]
+    fn priority_picks_the_type() {
+        check(&[Plain, Lrc], Some(synced("exact")), None, "plain exact");
+        check(&[Ttml, Srt], Some(synced("exact")), Some(vec![]), "none");
     }
 
     #[test]
     fn blank_lyrics_are_skipped() {
-        for blank in ["", "   ", "\n\t "] {
-            check_pick(
-                Record {
-                    synced_lyrics: Some(blank.to_string()),
-                    plain_lyrics: Some(PLAIN.to_string()),
-                    ..Record::default()
-                },
-                &[LyricsKind::Lrc, LyricsKind::Plain],
-                Some(Lyrics::Plain(PLAIN.to_string())),
-            );
-        }
-    }
+        let blank_synced = Record {
+            synced_lyrics: Some(" \n\t".to_string()),
+            ..unsynced("search")
+        };
 
-    #[test]
-    fn an_instrumental_track_needs_no_lyrics() {
-        check_pick(
-            Record {
-                instrumental: true,
-                ..Record::default()
-            },
-            &[LyricsKind::Lrc, LyricsKind::Plain],
-            Some(Lyrics::Instrumental),
-        );
-    }
-
-    #[test]
-    fn a_narrowed_pick_ignores_the_instrumental_flag() {
-        check_kinds(
-            Record {
-                instrumental: true,
-                ..full_record()
-            },
-            &[LyricsKind::Lrc],
-            Some(Lyrics::Lrc(SYNCED.to_string())),
-        );
-    }
-
-    #[test]
-    fn a_narrowed_pick_wont_fall_back_to_plain() {
-        check_kinds(
-            Record {
-                plain_lyrics: Some(PLAIN.to_string()),
-                ..Record::default()
-            },
-            &[LyricsKind::Lrc, LyricsKind::Lyricsfile],
+        check(
+            &[Lrc, Plain],
             None,
+            Some(vec![blank_synced]),
+            "plain search",
         );
-    }
-
-    #[test]
-    fn only_synced_formats_above_plain_are_worth_a_second_search() {
-        check_preferred(
-            &[LyricsKind::Lyricsfile, LyricsKind::Lrc, LyricsKind::Plain],
-            &[LyricsKind::Lyricsfile, LyricsKind::Lrc],
-        );
-        check_preferred(
-            &[LyricsKind::Lyricsfile, LyricsKind::Plain, LyricsKind::Lrc],
-            &[LyricsKind::Lyricsfile],
-        );
-    }
-
-    #[test]
-    fn plain_first_means_nothing_is_worth_searching_for() {
-        check_preferred(&[LyricsKind::Plain, LyricsKind::Lrc], &[]);
-    }
-
-    #[test]
-    fn without_plain_every_synced_format_is_worth_searching() {
-        check_preferred(
-            &[LyricsKind::Lrc, LyricsKind::Lyricsfile],
-            &[LyricsKind::Lrc, LyricsKind::Lyricsfile],
-        );
-    }
-
-    #[test]
-    fn unsupported_formats_are_never_preferred() {
-        check_preferred(
-            &[LyricsKind::Ttml, LyricsKind::Elrc, LyricsKind::Plain],
-            &[],
-        );
-    }
-
-    #[test]
-    fn a_record_deserializes_from_the_api_response() {
-        let json = r#"{
-            "id": 3396226,
-            "trackName": "I Want to Live",
-            "duration": 233.0,
-            "instrumental": false,
-            "plainLyrics": "I feel your breath",
-            "syncedLyrics": "[00:17.12] I feel your breath"
-        }"#;
-
-        let record: Record = serde_json::from_str(json).unwrap();
-
-        assert_eq!(record.duration, Some(233.0));
-        assert_eq!(record.plain_lyrics.as_deref(), Some("I feel your breath"));
-        assert_eq!(
-            record.synced_lyrics.as_deref(),
-            Some("[00:17.12] I feel your breath")
-        );
-        assert_eq!(record.lyricsfile, None);
-        assert!(!record.instrumental);
     }
 }

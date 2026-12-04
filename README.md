@@ -39,22 +39,22 @@ Make sure your Navidrome version is at least `v0.63.0`.
 
 At this time, the following providers are available. Please report any issues you encounter while using them.
 
-Some of the providers don't host lyrics themselves, they pull them from other websites. Those are indicated in the `Sources` column.
+The same provider can be added multiple times with different parameters. For example, a self-hosted LRCLIB instance and the official LRCLIB instance as fallback.
 
-| Provider                                  | Sources                                                               | Type                 | Notes                                                                |
-| ----------------------------------------- | --------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------- |
-| [LRCLIB](https://lrclib.net)              |                                                                       | plain,lrc,lyricsfile | Supports custom instances                                            |
-| [lyrics.ovh](https://lyrics.ovh)          | Genius, AZLyrics, Paroles.net, LyricsMania, Letras.mus.br, Lyrics.com | plain                | Supports custom instances                                            |
-| [lrcmux](https://lrcmux.dev)              | Deezer, Genius, KuGou, LRCLIB, NetEase, YouTube Music                 | plain,lrc,elrc       | Supports custom instances                                            |
-| [lrc.red](https://lrc.red)                |                                                                       | ttml,lrc,lyricsfile  |                                                                      |
-| [Unison](https://unison.betterlyrics.org) |                                                                       | ttml,elrc,lrc,plain  |                                                                      |
-| KuGou                                     |                                                                       | lrc,elrc             | Supports Chinese translations                                        |
-| NetEase                                   |                                                                       | lrc,elrc             | Supports Chinese translations                                        |
-| QQ Music                                  |                                                                       | lrc,elrc             | Supports Chinese translations                                        |
-| Apple Music                               |                                                                       | ttml                 | Supports translations and romanization. Requires active subscription |
-| Deezer                                    |                                                                       | plain,lrc,elrc       | Supports translations                                                |
-| stixoi.info                               |                                                                       | plain                | Greek lyrics                                                         |
-| Genie Music                               |                                                                       | lrc                  | Korean lyrics                                                        |
+| Provider                                  | Type                           | Notes                                                                |
+| ----------------------------------------- | ------------------------------ | -------------------------------------------------------------------- |
+| [lrc.red](https://lrc.red)                | ttml,elrc,lyricsfile,lrc,plain |                                                                      |
+| [LRCLIB](https://lrclib.net)              | lyricsfile,lrc,plain           | Supports custom instances                                            |
+| [lrcmux](https://lrcmux.dev)              | elrc,lrc,plain                 | Supports custom instances                                            |
+| [Unison](https://unison.betterlyrics.org) | ttml,elrc,lrc,plain            | Supports custom instances                                            |
+| [lyrics.ovh](https://lyrics.ovh)          | plain                          | Supports custom instances                                            |
+| Deezer                                    | elrc,lrc,plain                 | Supports translations                                                |
+| Apple Music                               | ttml                           | Supports translations and romanization. Requires active subscription |
+| KuGou                                     | elrc,lrc                       | Supports Chinese translations                                        |
+| NetEase                                   | elrc,lrc                       | Supports Chinese translations                                        |
+| QQ Music                                  | elrc,lrc                       | Supports Chinese translations                                        |
+| Genie Music                               | lrc                            | Korean service                                                       |
+| stixoi.info                               | plain                          | Greek lyrics archive                                                 |
 
 ## Provider modes
 

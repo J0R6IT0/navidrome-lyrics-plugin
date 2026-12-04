@@ -2,7 +2,8 @@ use crate::{
     config::{PluginConfig, ProviderEntry},
     types::{Lyrics, LyricsKind, LyricsTrack, TrackKind},
 };
-use nd_pdk::lyrics::TrackInfo;
+use extism_pdk::info;
+use nd_pdk::{host::cache, lyrics::TrackInfo};
 use services::{
     AppleMusic, Deezer, Genie, KuGou, LrcRed, Lrclib, Lrcmux, LyricsOvh, NetEase, QQMusic, Stixoi,
     Unison,
@@ -73,4 +74,49 @@ impl From<Lyrics> for ProviderLyrics {
             tracks: Vec::new(),
         }
     }
+}
+
+enum TokenError {
+    Rejected,
+    Other(ProviderError),
+}
+
+impl From<ProviderError> for TokenError {
+    fn from(error: ProviderError) -> Self {
+        TokenError::Other(error)
+    }
+}
+
+fn with_cached_token<T>(
+    cache_key: &str,
+    ttl_secs: i64,
+    fetch: impl Fn() -> ProviderResult<String>,
+    mut call: impl FnMut(&str) -> Result<T, TokenError>,
+) -> ProviderResult<T> {
+    let refresh = || -> ProviderResult<String> {
+        info!("{cache_key}: fetching a fresh token");
+        let token = fetch()?;
+        let _ = cache::set_string(cache_key, &token, ttl_secs);
+        Ok(token)
+    };
+
+    let token = match cache::get_string(cache_key) {
+        Ok(Some(token)) => token,
+        _ => refresh()?,
+    };
+
+    let result = match call(&token) {
+        Err(TokenError::Rejected) => {
+            info!("{cache_key}: token rejected, refreshing");
+            call(&refresh()?)
+        }
+        result => result,
+    };
+
+    result.map_err(|error| match error {
+        TokenError::Rejected => {
+            ProviderError::other("authorization failed even after refreshing the token")
+        }
+        TokenError::Other(error) => error,
+    })
 }

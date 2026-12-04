@@ -11,7 +11,14 @@ pub use providers::{ProviderEntry, ProviderMode, ProviderParams};
 
 type Result<T> = std::result::Result<T, Error>;
 
-const DEFAULT_LYRICS_FORMATS: [LyricsKind; 2] = [LyricsKind::Lrc, LyricsKind::Plain];
+const DEFAULT_LYRICS_FORMATS: [LyricsKind; 6] = [
+    LyricsKind::Ttml,
+    LyricsKind::Elrc,
+    LyricsKind::Lyricsfile,
+    LyricsKind::Lrc,
+    LyricsKind::Srt,
+    LyricsKind::Plain,
+];
 
 const DEFAULT_PLAIN_EXTENSION: &str = "txt";
 const DEFAULT_INSTRUMENTAL_EXTENSION: &str = "txt";

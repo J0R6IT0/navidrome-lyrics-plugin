@@ -11,8 +11,20 @@ impl ProviderParams {
         self.0.get(key).map(String::as_str)
     }
 
+    pub fn choice(&self, key: &str) -> Option<String> {
+        self.get(key)
+            .filter(|value| *value != "none")
+            .map(str::to_string)
+    }
+
     pub fn flag(&self, key: &str) -> bool {
         self.get(key) == Some("true")
+    }
+
+    /// The `baseUrl` param without trailing slashes, or `default`.
+    pub fn base_url(&self, default: &str) -> String {
+        let url = self.get("baseUrl").unwrap_or(default);
+        url.trim_end_matches('/').to_string()
     }
 }
 
@@ -164,6 +176,24 @@ mod tests {
         assert_eq!(providers[0].params.flag(key), expected, "{key} in {row}");
     }
 
+    #[track_caller]
+    fn check_base_url(params: &[(&str, &str)], expected: &str) {
+        let entry = entry("lrclib", params);
+        assert_eq!(entry.params.base_url("https://default"), expected);
+    }
+
+    #[test]
+    fn base_url_falls_back_to_the_default() {
+        check_base_url(&[], "https://default");
+        check_base_url(&[("baseUrl", "http://a:8080")], "http://a:8080");
+    }
+
+    #[test]
+    fn base_url_drops_trailing_slashes() {
+        check_base_url(&[("baseUrl", "http://a/")], "http://a");
+        check_base_url(&[("baseUrl", "http://a/api//")], "http://a/api");
+    }
+
     #[test]
     fn providers_keep_their_order() {
         check_providers(
@@ -175,10 +205,10 @@ mod tests {
     #[test]
     fn params_are_trimmed() {
         check_providers(
-            r#"[{"provider":"applemusic","mediaUserToken":" abc ","storefront":"gb"}]"#,
+            r#"[{"provider":"applemusic","mediaUserToken":" abc ","translationLanguage":"ja"}]"#,
             Some(&[entry(
                 "applemusic",
-                &[("mediaUserToken", "abc"), ("storefront", "gb")],
+                &[("mediaUserToken", "abc"), ("translationLanguage", "ja")],
             )]),
         );
     }
@@ -202,7 +232,7 @@ mod tests {
     #[test]
     fn blank_params_are_dropped() {
         check_providers(
-            r#"[{"provider":"lrclib","baseUrl":"   ","storefront":"","sources":[]}]"#,
+            r#"[{"provider":"lrclib","baseUrl":"   ","translationLanguage":"","sources":[]}]"#,
             Some(&[entry("lrclib", &[])]),
         );
     }

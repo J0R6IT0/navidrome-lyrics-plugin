@@ -1,5 +1,15 @@
+use extism_pdk::warn;
+use nd_pdk::host::matcher::{self, MatchOptions};
 use nd_pdk::lyrics::TrackInfo;
+use nd_pdk::types::SongRef;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static ISRC: OnceLock<Option<String>> = OnceLock::new();
+
+const DASHES: [char; 7] = [
+    '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}',
+];
 
 pub trait TrackInfoExt {
     fn label(&self) -> String;
@@ -10,6 +20,9 @@ pub trait TrackInfoExt {
     fn clean_title(&self) -> String;
     fn matches_duration(&self, other: Duration, tolerance: Duration) -> bool;
     fn matches_album(&self, other: &str) -> bool;
+    fn matches_title(&self, other: &str) -> bool;
+    fn matches_artist(&self, credits: &str) -> bool;
+    fn isrc(&self) -> Option<&str>;
 }
 
 impl TrackInfoExt for TrackInfo {
@@ -38,22 +51,7 @@ impl TrackInfoExt for TrackInfo {
     }
 
     fn clean_title(&self) -> String {
-        let mut out = String::with_capacity(self.title.len());
-        let mut depth = 0u32;
-
-        for c in self.title.chars() {
-            match c {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth = depth.saturating_sub(1),
-                _ if depth == 0 => out.push(c),
-                _ => {}
-            }
-        }
-
-        out.split_whitespace()
-            .take_while(|word| !matches!(*word, "-" | "‐" | "‒" | "–" | "—" | "―"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        clean_title(&self.title)
     }
 
     fn matches_duration(&self, other: Duration, tolerance: Duration) -> bool {
@@ -63,6 +61,102 @@ impl TrackInfoExt for TrackInfo {
     fn matches_album(&self, other: &str) -> bool {
         albums_match(&self.album, other)
     }
+
+    fn matches_title(&self, other: &str) -> bool {
+        titles_match(&self.title, other)
+    }
+
+    fn matches_artist(&self, credits: &str) -> bool {
+        let credits = artist_key(credits);
+
+        !self.has_artist()
+            || !credits.is_empty()
+                && self.artists.iter().any(|artist| {
+                    let name = artist_key(&artist.name);
+                    !name.is_empty() && (credits.contains(&name) || name.contains(&credits))
+                })
+    }
+
+    fn isrc(&self) -> Option<&str> {
+        ISRC.get_or_init(|| lookup_isrc(self)).as_deref()
+    }
+}
+
+fn lookup_isrc(track: &TrackInfo) -> Option<String> {
+    let song = SongRef {
+        id: track.id.clone(),
+        ..Default::default()
+    };
+
+    match matcher::match_songs(vec![song], MatchOptions::default()) {
+        Ok(matches) => matches
+            .into_iter()
+            .next()
+            .flatten()?
+            .tags
+            .get("isrc")?
+            .iter()
+            .find_map(|isrc| normalize_isrc(isrc)),
+        Err(err) => {
+            warn!("failed to look up the ISRC for '{}': {err}", track.label());
+            None
+        }
+    }
+}
+
+fn normalize_isrc(raw: &str) -> Option<String> {
+    let isrc: String = raw
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    let bytes = isrc.as_bytes();
+    let valid = bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit);
+
+    valid.then_some(isrc)
+}
+
+fn clean_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut depth = 0u32;
+
+    for c in title.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+
+    out.split_whitespace()
+        .take_while(|word| !word.chars().all(|c| DASHES.contains(&c)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn titles_match(mine: &str, other: &str) -> bool {
+    match (title_words(mine), title_words(other)) {
+        (Some(mine), Some(other)) => mine.contains(&other) || other.contains(&mine),
+        _ => false,
+    }
+}
+
+fn title_words(title: &str) -> Option<String> {
+    let title = clean_title(title).to_lowercase().replace('&', " and ");
+    let words = words(&title).collect::<Vec<_>>().join(" ");
+    (!words.is_empty()).then(|| format!(" {words} "))
+}
+
+fn artist_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && !DASHES.contains(c))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub fn track_label(id: &str, artist: &str, title: &str) -> String {
@@ -305,6 +399,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nd_pdk::types::ArtistRef;
 
     #[track_caller]
     fn check_label(id: &str, artist: &str, title: &str, expected: &str) {
@@ -407,6 +502,100 @@ mod tests {
         check_clean_title("", "");
     }
 
+    #[track_caller]
+    fn check_title_match(a: &str, b: &str, expected: bool) {
+        for (mine, other) in [(a, b), (b, a)] {
+            let track = TrackInfo {
+                title: mine.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                track.matches_title(other),
+                expected,
+                "{mine:?} vs {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn titles_match_ignoring_case_punctuation_and_annotations() {
+        check_title_match("Don't Stop Me Now", "don’t stop me now", true);
+        check_title_match("FATHER", "Father (feat. Travis Scott)", true);
+        check_title_match("Song - Remastered 2011", "Song [Live]", true);
+    }
+
+    #[test]
+    fn titles_match_when_one_contains_the_other() {
+        check_title_match(
+            "Stateside + Zara Larsson",
+            "Stateside (with Zara Larsson)",
+            true,
+        );
+        check_title_match("X (feat. Maluma) Remix", "X (Remix) [feat. Maluma]", true);
+    }
+
+    #[test]
+    fn titles_match_with_an_ampersand_for_and() {
+        check_title_match("Spicks & Specks", "Spicks and Specks", true);
+        check_title_match("Rock&Roll", "Rock and Roll", true);
+    }
+
+    #[test]
+    fn different_titles_do_not_match() {
+        check_title_match("PABLO", "Waves", false);
+        check_title_match("Wish You Were Here", "The Machine Song (Demo #2)", false);
+        check_title_match("Love", "Lovely Day", false);
+    }
+
+    #[test]
+    fn empty_titles_never_match() {
+        check_title_match("", "Song", false);
+        check_title_match("(Untitled)", "Song", false);
+    }
+
+    #[track_caller]
+    fn check_artist_match(artists: &[&str], credits: &str, expected: bool) {
+        let track = TrackInfo {
+            artists: artists
+                .iter()
+                .map(|name| ArtistRef {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            track.matches_artist(credits),
+            expected,
+            "{artists:?} vs {credits:?}"
+        );
+    }
+
+    #[test]
+    fn artists_match_ignoring_case_spaces_and_dashes() {
+        check_artist_match(&["JAY Z"], "Jay-Z", true);
+        check_artist_match(&["Ne-Yo"], "NeYo", true);
+        check_artist_match(&["Bee Gees"], "bee gees", true);
+    }
+
+    #[test]
+    fn artists_match_when_one_credit_contains_the_other() {
+        check_artist_match(&["Dua Lipa"], "Dua Lipa & Elton John", true);
+        check_artist_match(&["Elton John", "Dua Lipa"], "Dua Lipa", true);
+    }
+
+    #[test]
+    fn different_artists_do_not_match() {
+        check_artist_match(&["Jacques Brel"], "Mort Shuman", false);
+        check_artist_match(&["Bee Gees"], "", false);
+    }
+
+    #[test]
+    fn a_track_without_artists_matches_any_credits() {
+        check_artist_match(&[], "Anyone", true);
+    }
+
     #[test]
     fn albums_match_ignoring_case_and_punctuation() {
         check_album_match("Born to Run", "born to run", true);
@@ -502,5 +691,28 @@ mod tests {
     fn empty_albums_never_match() {
         check_album_match("", "Born to Run", false);
         check_album_match("", "", false);
+    }
+
+    #[track_caller]
+    fn check_isrc(raw: &str, expected: Option<&str>) {
+        assert_eq!(normalize_isrc(raw).as_deref(), expected);
+    }
+
+    #[test]
+    fn isrcs_are_normalized() {
+        check_isrc("USRC17607839", Some("USRC17607839"));
+        check_isrc("US-RC1-76-07839", Some("USRC17607839"));
+        check_isrc(" us-rc1-76-07839 ", Some("USRC17607839"));
+        check_isrc("GB 2LD 06 00001", Some("GB2LD0600001"));
+    }
+
+    #[test]
+    fn invalid_isrcs_are_rejected() {
+        check_isrc("", None);
+        check_isrc("USRC1760783", None);
+        check_isrc("USRC176078390", None);
+        check_isrc("1SRC17607839", None);
+        check_isrc("USRC1760783X", None);
+        check_isrc("US-RC!-76-07839", None);
     }
 }

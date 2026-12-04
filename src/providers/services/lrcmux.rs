@@ -12,58 +12,6 @@ use std::time::Duration;
 const DEFAULT_BASE_URL: &str = "https://api.lrcmux.dev";
 const KNOWN_SOURCES: &[&str] = &["deezer", "genius", "kugou", "lrclib", "netease", "ytmusic"];
 
-#[derive(Deserialize)]
-struct JsonResponse {
-    track: JsonTrack,
-    meta: JsonMeta,
-    #[serde(default)]
-    lines: Vec<Line>,
-}
-
-#[derive(Deserialize)]
-struct JsonTrack {
-    #[serde(default)]
-    duration: f32,
-    #[serde(default)]
-    album: String,
-}
-
-#[derive(Deserialize)]
-struct JsonMeta {
-    level: SyncLevel,
-    source: JsonSource,
-    #[serde(default)]
-    instrumental: bool,
-}
-
-#[derive(Deserialize)]
-struct JsonSource {
-    id: String,
-}
-
-#[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-enum SyncLevel {
-    Word,
-    Line,
-    None,
-}
-
-#[derive(Deserialize)]
-struct Line {
-    text: String,
-    start: Option<i64>,
-    end: Option<i64>,
-    words: Option<Vec<Word>>,
-}
-
-#[derive(Deserialize)]
-struct Word {
-    text: String,
-    start: i64,
-    end: Option<i64>,
-}
-
 pub struct Lrcmux {
     base_url: String,
     sources: Option<String>,
@@ -72,36 +20,44 @@ pub struct Lrcmux {
 impl Lrcmux {
     pub fn create(params: &ProviderParams) -> Box<dyn LyricsProvider> {
         Box::new(Self {
-            base_url: params
-                .get("baseUrl")
-                .unwrap_or(DEFAULT_BASE_URL)
-                .to_string(),
-            sources: restrict_sources(params.get("sources")),
+            base_url: params.base_url(DEFAULT_BASE_URL),
+            sources: allowed_sources(params.get("sources")),
         })
     }
 
-    fn get(&self, track: &TrackInfo) -> ProviderResult<Option<JsonResponse>> {
-        let Some(sources) = &self.sources else {
-            return Ok(None);
+    fn find(
+        &self,
+        track: &TrackInfo,
+        cfg: &PluginConfig,
+        sources: &str,
+    ) -> ProviderResult<Option<GetResponse>> {
+        let url = format!("{}/get", self.base_url);
+
+        if let Some(isrc) = track.isrc() {
+            match send(Http::get(&url).param("isrc", isrc), sources) {
+                Ok(Some(found)) if ensure_matches(track, &found.track, cfg).is_ok() => {
+                    return Ok(Some(found));
+                }
+                Err(rate_limited @ ProviderError::RateLimited { .. }) => return Err(rate_limited),
+                _ => {}
+            }
+        }
+
+        let Some(artist) = track.first_artist() else {
+            return Err(ProviderError::other("track has no artist"));
         };
 
-        let response = Http::get(format!("{}/get", self.base_url))
-            .param("artist", track.first_artist().unwrap_or_default())
+        let search = Http::get(url)
+            .param("artist", artist)
             .param("title", &track.title)
             .param("album", &track.album)
-            .param("duration", track.duration().as_secs().to_string())
-            .param("sources", sources)
-            .send()?;
+            .param("duration", track.duration().as_secs().to_string());
 
-        match response.status {
-            200 => {
-                let response: JsonResponse = response.json("get")?;
-                validate_source(&response.meta.source.id, sources)?;
-                Ok(Some(response))
-            }
-            404 => Ok(None),
-            _ => Err(response.error("lrcmux")),
+        let found = send(search, sources)?;
+        if let Some(found) = &found {
+            ensure_matches(track, &found.track, cfg)?;
         }
+        Ok(found)
     }
 }
 
@@ -123,119 +79,170 @@ impl LyricsProvider for Lrcmux {
         track: &TrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
-        if !track.has_artist() {
-            return Err(ProviderError::other("track has no artist"));
-        }
-
-        let Some(response) = self.get(track)? else {
+        let Some(sources) = &self.sources else {
             return Ok(None);
         };
 
-        if !Duration::try_from_secs_f32(response.track.duration)
-            .is_ok_and(|d| track.matches_duration(d, cfg.duration_tolerance))
-        {
-            return Err(ProviderError::other(format!(
-                "duration mismatch: expected {}s ±{}s, got {}s",
-                track.duration().as_secs(),
-                cfg.duration_tolerance.as_secs(),
-                response.track.duration
-            )));
-        }
-
-        if cfg.require_album_match && !track.matches_album(&response.track.album) {
-            return Err(ProviderError::other(format!(
-                "album mismatch: expected '{}', got '{}'",
-                track.album, response.track.album
-            )));
-        }
-
-        Ok(pick_lyrics(response, &cfg.lyrics_type_priority).map(Into::into))
+        let found = self.find(track, cfg, sources)?;
+        Ok(found
+            .and_then(|found| found.to_lyrics(&cfg.lyrics_type_priority))
+            .map(Into::into))
     }
 }
 
-fn pick_lyrics(response: JsonResponse, order: &[LyricsKind]) -> Option<Lyrics> {
-    if response.meta.instrumental {
-        return Some(Lyrics::Instrumental);
-    }
+fn allowed_sources(configured: Option<&str>) -> Option<String> {
+    let configured: Vec<&str> = configured
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+        .collect();
 
-    let level = response.meta.level;
-    let lines = response.lines;
+    let allowed: Vec<&str> = KNOWN_SOURCES
+        .iter()
+        .copied()
+        .filter(|known| configured.is_empty() || configured.contains(known))
+        .collect();
 
-    order.iter().find_map(|kind| match kind {
-        LyricsKind::Elrc if level == SyncLevel::Word => Some(build_elrc(&lines))
-            .filter(|s| !s.is_empty())
-            .map(Lyrics::Elrc),
-        LyricsKind::Lrc if level != SyncLevel::None => Some(build_lrc(&lines))
-            .filter(|s| !s.is_empty())
-            .map(Lyrics::Lrc),
-        LyricsKind::Plain => Some(Lyrics::Plain(build_plain(&lines))),
-        _ => None,
-    })
+    (!allowed.is_empty()).then(|| allowed.join(","))
 }
 
-fn validate_source(source: &str, requested_sources: &str) -> ProviderResult<()> {
-    if !KNOWN_SOURCES.contains(&source)
-        || !requested_sources
-            .split(',')
-            .any(|requested| requested == source)
-    {
-        return Err(ProviderError::other("response source was not requested"));
+fn send(request: Http, sources: &str) -> ProviderResult<Option<GetResponse>> {
+    let response = request.param("sources", sources).send()?;
+    let found: GetResponse = match response.status {
+        200 => response.json("get")?,
+        404 => return Ok(None),
+        _ => return Err(response.error("the get endpoint")),
+    };
+
+    let source = &found.meta.source.id;
+    if !sources.split(',').any(|requested| requested == source) {
+        return Err(ProviderError::other(format!(
+            "got lyrics from '{source}', which was not requested"
+        )));
+    }
+    Ok(Some(found))
+}
+
+fn ensure_matches(track: &TrackInfo, found: &Track, cfg: &PluginConfig) -> ProviderResult<()> {
+    if !track.matches_duration(Duration::from_secs(found.duration), cfg.duration_tolerance) {
+        return Err(ProviderError::other(format!(
+            "duration mismatch: expected {}s ±{}s, got {}s",
+            track.duration().as_secs(),
+            cfg.duration_tolerance.as_secs(),
+            found.duration
+        )));
+    }
+
+    if cfg.require_album_match && !track.matches_album(&found.album) {
+        return Err(ProviderError::other(format!(
+            "album mismatch: expected '{}', got '{}'",
+            track.album, found.album
+        )));
     }
     Ok(())
 }
 
-fn restrict_sources(configured: Option<&str>) -> Option<String> {
-    let configured = configured.unwrap_or_default();
-    if configured.split(',').all(|source| source.trim().is_empty()) {
-        return Some(KNOWN_SOURCES.join(","));
-    }
+#[derive(Deserialize)]
+struct GetResponse {
+    track: Track,
+    meta: Meta,
+    lines: Vec<Line>,
+}
 
-    let mut picked = Vec::new();
-    for source in configured.split(',').map(str::trim) {
-        if KNOWN_SOURCES.contains(&source) && !picked.contains(&source) {
-            picked.push(source);
+impl GetResponse {
+    fn to_lyrics(&self, order: &[LyricsKind]) -> Option<Lyrics> {
+        if self.meta.instrumental {
+            return Some(Lyrics::Instrumental);
         }
-    }
 
-    (!picked.is_empty()).then(|| picked.join(","))
-}
-
-fn timed_words(line: &Line, words: &[Word]) -> Vec<types::Word> {
-    words
-        .iter()
-        .enumerate()
-        .map(|(i, w)| types::Word {
-            text: w.text.clone(),
-            start_ms: w.start,
-            end_ms: w
-                .end
-                .or_else(|| words.get(i + 1).map(|next| next.start))
-                .or(line.end)
-                .unwrap_or(w.start),
+        let lines = &self.lines;
+        order.iter().find_map(|kind| match (kind, self.meta.level) {
+            (LyricsKind::Elrc, SyncLevel::Word) => Some(Lyrics::Elrc(render_elrc(lines))),
+            (LyricsKind::Lrc, SyncLevel::Word | SyncLevel::Line) => {
+                Some(Lyrics::Lrc(render_lrc(lines)))
+            }
+            (LyricsKind::Plain, _) => Some(Lyrics::Plain(render_plain(lines))),
+            _ => None,
         })
-        .collect()
+    }
 }
 
-fn build_elrc(lines: &[Line]) -> String {
+#[derive(Deserialize)]
+struct Track {
+    duration: u64,
+    album: String,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    level: SyncLevel,
+    source: Source,
+    #[serde(default)]
+    instrumental: bool,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    id: String,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum SyncLevel {
+    Word,
+    Line,
+    None,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    text: String,
+    start: Option<i64>,
+    #[serde(default)]
+    words: Vec<Word>,
+}
+
+#[derive(Deserialize)]
+struct Word {
+    text: String,
+    start: i64,
+    end: i64,
+}
+
+fn render_elrc(lines: &[Line]) -> String {
     lines
         .iter()
-        .filter_map(|l| elrc::render_line(l.start?, &timed_words(l, l.words.as_deref()?)))
+        .filter_map(|line| {
+            let words: Vec<types::Word> = line
+                .words
+                .iter()
+                .map(|word| types::Word::new(word.text.as_str(), word.start, word.end))
+                .collect();
+            elrc::render_line(line.start?, &words)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn build_lrc(lines: &[Line]) -> String {
+fn render_lrc(lines: &[Line]) -> String {
     lines
         .iter()
-        .filter_map(|l| Some(format!("[{}] {}", lrc::format_timestamp(l.start?), l.text)))
+        .filter_map(|line| {
+            Some(format!(
+                "[{}] {}",
+                lrc::format_timestamp(line.start?),
+                line.text
+            ))
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn build_plain(lines: &[Line]) -> String {
+fn render_plain(lines: &[Line]) -> String {
     lines
         .iter()
-        .map(|l| l.text.as_str())
+        .map(|line| line.text.as_str())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -243,220 +250,140 @@ fn build_plain(lines: &[Line]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use LyricsKind::{Elrc, Lrc, Plain, Srt, Ttml};
 
-    fn word(text: &str, start: i64, end: i64) -> Word {
-        Word {
-            text: text.into(),
-            start,
-            end: Some(end),
-        }
-    }
+    const ALL_KINDS: &[LyricsKind] = &[Elrc, Lrc, Plain];
+    const ALL_SOURCES: &str = "deezer,genius,kugou,lrclib,netease,ytmusic";
 
-    fn synced_line() -> Line {
-        Line {
-            text: "hello world".into(),
-            start: Some(1000),
-            end: Some(3000),
-            words: Some(vec![word("hello", 1000, 2000), word("world", 2000, 3000)]),
-        }
-    }
+    const WORD_SYNCED: &str = r#"[
+        {"text": "Is this", "start": 570, "end": 1500, "words": [
+            {"text": "Is ", "start": 570, "end": 770},
+            {"text": "this", "start": 770, "end": 1070}
+        ]},
+        {"text": "", "start": 1500, "end": 9000},
+        {"text": "real", "start": 9000, "end": 9600, "words": [
+            {"text": "real", "start": 9000, "end": 9400}
+        ]}
+    ]"#;
 
-    fn response(level: SyncLevel, instrumental: bool, lines: Vec<Line>) -> JsonResponse {
-        JsonResponse {
-            track: JsonTrack {
-                duration: 180.0,
-                album: String::new(),
-            },
-            meta: JsonMeta {
-                level,
-                source: JsonSource {
-                    id: "deezer".into(),
-                },
-                instrumental,
-            },
-            lines,
-        }
+    const LINE_SYNCED: &str = r#"[
+        {"text": "Is this", "start": 570, "end": 1500},
+        {"text": "", "start": 1500, "end": 9000},
+        {"text": "real", "start": 9000, "end": 9600}
+    ]"#;
+
+    const UNSYNCED: &str = r#"[{"text": "Is this"}, {"text": ""}, {"text": "real"}]"#;
+
+    fn response(level: &str, lines: &str) -> String {
+        format!(
+            r#"{{
+                "track": {{"duration": 180, "album": ""}},
+                "meta": {{"source": {{"id": "kugou"}}, "level": "{level}"}},
+                "lines": {lines}
+            }}"#
+        )
     }
 
     #[track_caller]
-    fn check_pick(response: JsonResponse, order: &[LyricsKind], expected: Option<Lyrics>) {
-        assert_eq!(pick_lyrics(response, order), expected);
+    fn check(response: &str, order: &[LyricsKind], expected: Option<Lyrics>) {
+        let response: GetResponse = serde_json::from_str(response).unwrap();
+        assert_eq!(response.to_lyrics(order), expected);
     }
 
     #[test]
-    fn the_highest_priority_format_the_sync_level_allows_wins() {
-        check_pick(
-            response(SyncLevel::Word, false, vec![synced_line()]),
-            &[LyricsKind::Elrc, LyricsKind::Lrc, LyricsKind::Plain],
-            Some(Lyrics::Elrc(build_elrc(&[synced_line()]))),
-        );
-        check_pick(
-            response(SyncLevel::Line, false, vec![synced_line()]),
-            &[LyricsKind::Elrc, LyricsKind::Lrc, LyricsKind::Plain],
-            Some(Lyrics::Lrc(build_lrc(&[synced_line()]))),
-        );
-        check_pick(
-            response(SyncLevel::None, false, vec![synced_line()]),
-            &[LyricsKind::Elrc, LyricsKind::Lrc, LyricsKind::Plain],
-            Some(Lyrics::Plain("hello world".into())),
+    fn word_synced_lyrics_become_elrc() {
+        check(
+            &response("word", WORD_SYNCED),
+            ALL_KINDS,
+            Some(Lyrics::Elrc(
+                "[00:00.57]<00:00.57>Is <00:00.77>this<00:01.07>\n\
+                 [00:09.00]<00:09.00>real<00:09.40>"
+                    .into(),
+            )),
         );
     }
 
     #[test]
-    fn a_format_above_the_sync_level_is_skipped() {
-        check_pick(
-            response(SyncLevel::Line, false, vec![synced_line()]),
-            &[LyricsKind::Elrc, LyricsKind::Plain],
-            Some(Lyrics::Plain("hello world".into())),
-        );
-        check_pick(
-            response(SyncLevel::None, false, vec![synced_line()]),
-            &[LyricsKind::Elrc, LyricsKind::Lrc],
-            None,
+    fn line_synced_lyrics_become_lrc() {
+        check(
+            &response("line", LINE_SYNCED),
+            ALL_KINDS,
+            Some(Lyrics::Lrc(
+                "[00:00.57] Is this\n[00:01.50] \n[00:09.00] real".into(),
+            )),
         );
     }
 
     #[test]
-    fn a_synced_format_with_no_timed_lines_is_skipped() {
-        let untimed = Line {
-            text: "plain".into(),
-            start: None,
-            end: None,
-            words: None,
-        };
-        check_pick(
-            response(SyncLevel::Word, false, vec![untimed]),
-            &[LyricsKind::Elrc, LyricsKind::Plain],
-            Some(Lyrics::Plain("plain".into())),
+    fn unsynced_lyrics_become_plain() {
+        check(
+            &response("none", UNSYNCED),
+            ALL_KINDS,
+            Some(Lyrics::Plain("Is this\n\nreal".into())),
         );
     }
 
     #[test]
-    fn an_instrumental_track_needs_no_lines() {
-        check_pick(
-            response(SyncLevel::None, true, vec![]),
-            &[LyricsKind::Elrc, LyricsKind::Lrc, LyricsKind::Plain],
+    fn types_are_tried_in_the_configured_order() {
+        check(
+            &response("word", WORD_SYNCED),
+            &[Ttml, Lrc, Elrc],
+            Some(Lyrics::Lrc(
+                "[00:00.57] Is this\n[00:01.50] \n[00:09.00] real".into(),
+            )),
+        );
+        check(
+            &response("word", WORD_SYNCED),
+            &[Plain, Elrc],
+            Some(Lyrics::Plain("Is this\n\nreal".into())),
+        );
+        check(&response("word", WORD_SYNCED), &[Ttml, Srt], None);
+    }
+
+    #[test]
+    fn types_above_the_sync_level_are_skipped() {
+        check(
+            &response("line", LINE_SYNCED),
+            &[Elrc, Plain],
+            Some(Lyrics::Plain("Is this\n\nreal".into())),
+        );
+        check(&response("none", UNSYNCED), &[Elrc, Lrc], None);
+    }
+
+    #[test]
+    fn instrumental_tracks_need_no_lines() {
+        check(
+            r#"{
+                "track": {"duration": 180, "album": ""},
+                "meta": {"source": {"id": "deezer"}, "level": "none", "instrumental": true},
+                "lines": []
+            }"#,
+            ALL_KINDS,
             Some(Lyrics::Instrumental),
-        );
-    }
-
-    #[test]
-    fn formats_this_provider_cannot_serve_are_never_picked() {
-        check_pick(
-            response(SyncLevel::Word, false, vec![synced_line()]),
-            &[LyricsKind::Ttml, LyricsKind::Srt],
-            None,
         );
     }
 
     #[track_caller]
     fn check_sources(configured: Option<&str>, expected: Option<&str>) {
         assert_eq!(
-            restrict_sources(configured).as_deref(),
+            allowed_sources(configured).as_deref(),
             expected,
-            "sources from {configured:?}"
+            "{configured:?}"
         );
     }
 
     #[test]
-    fn sources_default_to_an_explicit_allowlist_when_unset_or_blank() {
-        for configured in [None, Some(""), Some(" \t\n "), Some(" , , ")] {
-            check_sources(
-                configured,
-                Some("deezer,genius,kugou,lrclib,netease,ytmusic"),
-            );
-        }
+    fn sources_default_to_all_known_ones() {
+        check_sources(None, Some(ALL_SOURCES));
+        check_sources(Some(" , , "), Some(ALL_SOURCES));
     }
 
     #[test]
-    fn all_selected_sources_remain_explicit() {
-        let configured = "deezer,genius,kugou,lrclib,netease,ytmusic";
-        check_sources(Some(configured), Some(configured));
-    }
-
-    #[test]
-    fn elrc_renders_word_timings() {
-        assert_eq!(
-            build_elrc(&[synced_line()]),
-            "[00:01.00]<00:01.00>hello<00:02.00>world<00:03.00>"
+    fn unknown_and_repeated_sources_are_dropped() {
+        check_sources(
+            Some("ytmusic, kugou,kugou,musixmatch"),
+            Some("kugou,ytmusic"),
         );
-    }
-
-    #[test]
-    fn elrc_ends_on_the_last_word_not_on_the_line() {
-        let lines = vec![Line {
-            text: "Yeah".into(),
-            start: Some(14075),
-            end: Some(27672),
-            words: Some(vec![word("Yeah", 14075, 14252)]),
-        }];
-        assert_eq!(build_elrc(&lines), "[00:14.08]<00:14.08>Yeah<00:14.25>");
-    }
-
-    #[test]
-    fn elrc_falls_back_to_the_line_end_when_the_last_word_has_none() {
-        let lines = vec![Line {
-            text: "hello".into(),
-            start: Some(1000),
-            end: Some(3000),
-            words: Some(vec![Word {
-                text: "hello".into(),
-                start: 1000,
-                end: None,
-            }]),
-        }];
-        assert_eq!(build_elrc(&lines), "[00:01.00]<00:01.00>hello<00:03.00>");
-    }
-
-    #[test]
-    fn elrc_falls_back_to_the_next_word_before_the_line_end() {
-        let lines = vec![Line {
-            text: "hello world".into(),
-            start: Some(1000),
-            end: Some(9000),
-            words: Some(vec![
-                Word {
-                    text: "hello ".into(),
-                    start: 1000,
-                    end: None,
-                },
-                word("world", 2000, 3000),
-            ]),
-        }];
-        assert_eq!(
-            build_elrc(&lines),
-            "[00:01.00]<00:01.00>hello <00:02.00>world<00:03.00>"
-        );
-    }
-
-    #[test]
-    fn lrc_renders_line_timestamps() {
-        let lines = vec![
-            Line {
-                text: "first".into(),
-                start: Some(1000),
-                end: None,
-                words: None,
-            },
-            Line {
-                text: "second".into(),
-                start: Some(2500),
-                end: None,
-                words: None,
-            },
-        ];
-        assert_eq!(build_lrc(&lines), "[00:01.00] first\n[00:02.50] second");
-    }
-
-    #[test]
-    fn a_build_is_empty_when_no_line_has_timings() {
-        let lines = vec![Line {
-            text: "plain".into(),
-            start: None,
-            end: None,
-            words: None,
-        }];
-        assert!(build_elrc(&lines).is_empty());
-        assert!(build_lrc(&lines).is_empty());
+        check_sources(Some("musixmatch"), None);
     }
 }

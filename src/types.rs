@@ -16,6 +16,18 @@ pub enum Lyrics {
 }
 
 impl Lyrics {
+    pub fn new(kind: LyricsKind, text: String) -> Self {
+        match kind {
+            LyricsKind::Plain => Lyrics::Plain(text),
+            LyricsKind::Lrc => Lyrics::Lrc(text),
+            LyricsKind::Elrc => Lyrics::Elrc(text),
+            LyricsKind::Ttml => Lyrics::Ttml(text),
+            LyricsKind::Srt => Lyrics::Srt(text),
+            LyricsKind::Lyricsfile => Lyrics::Lyricsfile(text),
+            LyricsKind::Instrumental => Lyrics::Instrumental,
+        }
+    }
+
     pub fn kind(&self) -> LyricsKind {
         match self {
             Lyrics::Plain(_) => LyricsKind::Plain,

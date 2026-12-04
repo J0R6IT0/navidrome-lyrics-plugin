@@ -90,15 +90,7 @@ fn decode(entry: &[u8]) -> io::Result<Lyrics> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing lyrics type"))?;
     text.drain(..header_len);
 
-    Ok(match kind {
-        LyricsKind::Plain => Lyrics::Plain(text),
-        LyricsKind::Lrc => Lyrics::Lrc(text),
-        LyricsKind::Elrc => Lyrics::Elrc(text),
-        LyricsKind::Ttml => Lyrics::Ttml(text),
-        LyricsKind::Srt => Lyrics::Srt(text),
-        LyricsKind::Lyricsfile => Lyrics::Lyricsfile(text),
-        LyricsKind::Instrumental => Lyrics::Instrumental,
-    })
+    Ok(Lyrics::new(kind, text))
 }
 
 #[cfg(test)]

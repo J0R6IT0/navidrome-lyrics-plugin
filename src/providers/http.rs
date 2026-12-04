@@ -56,11 +56,6 @@ impl Http {
         self
     }
 
-    pub fn headers(mut self, headers: HashMap<String, String>) -> Self {
-        self.headers.extend(headers);
-        self
-    }
-
     pub fn body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self

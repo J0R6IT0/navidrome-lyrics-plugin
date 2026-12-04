@@ -7,56 +7,18 @@ use crate::{
 use nd_pdk::lyrics::TrackInfo;
 use serde::Deserialize;
 
-const BASE_URL: &str = "https://unison.boidu.dev";
+const DEFAULT_BASE_URL: &str = "https://unison.betterlyrics.org";
+const SEARCH_LIMIT: &str = "50";
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum Record {
-    Success {
-        data: LyricsData,
-    },
-
-    Failure {
-        error: String,
-        code: String,
-        hint: String,
-    },
+pub struct Unison {
+    base_url: String,
 }
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LyricsData {
-    pub format: LyricsFormat,
-    pub sync_type: SyncType,
-    pub album: Option<String>,
-    pub lyrics: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub enum LyricsFormat {
-    #[serde(rename = "ttml")]
-    Ttml,
-    #[serde(rename = "lrc")]
-    Lrc,
-    #[serde(rename = "plain")]
-    Plain,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-pub enum SyncType {
-    #[serde(rename = "plain")]
-    Plain,
-    #[serde(rename = "linesync")]
-    Line,
-    #[serde(rename = "richsync")]
-    Rich,
-}
-
-pub struct Unison;
 
 impl Unison {
-    pub fn create(_params: &ProviderParams) -> Box<dyn LyricsProvider> {
-        Box::new(Self)
+    pub fn create(params: &ProviderParams) -> Box<dyn LyricsProvider> {
+        Box::new(Self {
+            base_url: params.base_url(DEFAULT_BASE_URL),
+        })
     }
 }
 
@@ -70,53 +32,86 @@ impl LyricsProvider for Unison {
         ]
     }
 
+    fn log_params(&self) -> Vec<(&'static str, String)> {
+        vec![("baseUrl", self.base_url.clone())]
+    }
+
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
-        let mut request = Http::get(format!("{BASE_URL}/lyrics"))
+        if !track.has_artist() {
+            return Err(ProviderError::other("track has no artist"));
+        }
+
+        let mut request = Http::get(format!("{}/lyrics/search", self.base_url))
             .param("song", &track.title)
             .param("artist", track.all_artists(", "))
-            .param("duration", track.duration.to_string());
-
-        if let Some(isrc) = track.isrc() {
-            request = request.param("isrc", isrc);
-        }
+            .param("duration", track.duration.to_string())
+            .param("limit", SEARCH_LIMIT);
 
         if cfg.require_album_match {
             request = request.param("album", &track.album);
         }
 
         let response = request.send()?;
-
-        let record = match response.status {
-            200 => response.json::<Record>("Unison Lyrics API")?,
-            404 => return Ok(None),
-            _ => return Err(response.error("Unison Lyrics API")),
+        let search: SearchResponse = match response.status {
+            200 => response.json("search")?,
+            _ => return Err(response.error("the search endpoint")),
         };
 
-        let data = match record {
-            Record::Success { data } => data,
-            Record::Failure { error, code, hint } => {
-                return Err(ProviderError::other(format!(
-                    "Unison Lyrics API error: {} (code: {}, hint: {})",
-                    error, code, hint
-                )));
-            }
-        };
+        let lyrics = search
+            .data
+            .into_iter()
+            .filter(|result| {
+                !cfg.require_album_match
+                    || track.matches_album(result.album.as_deref().unwrap_or_default())
+            })
+            .map(SearchResult::into_lyrics)
+            .find(|lyrics| cfg.accepts(lyrics));
 
-        if cfg.require_album_match && !track.matches_album(data.album.as_deref().unwrap_or("")) {
-            return Ok(None);
-        }
-
-        let lyrics = match data.format {
-            LyricsFormat::Ttml => Lyrics::Ttml(data.lyrics),
-            LyricsFormat::Lrc if data.sync_type == SyncType::Rich => Lyrics::Elrc(data.lyrics),
-            LyricsFormat::Lrc => Lyrics::Lrc(data.lyrics),
-            LyricsFormat::Plain => Lyrics::Plain(data.lyrics),
-        };
-
-        Ok(Some(lyrics.into()))
+        Ok(lyrics.map(Into::into))
     }
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    data: Vec<SearchResult>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchResult {
+    format: Format,
+    sync_type: SyncType,
+    album: Option<String>,
+    lyrics: String,
+}
+
+impl SearchResult {
+    fn into_lyrics(self) -> Lyrics {
+        match (self.format, self.sync_type) {
+            (Format::Ttml, _) => Lyrics::Ttml(self.lyrics),
+            (Format::Lrc, SyncType::RichSync) => Lyrics::Elrc(self.lyrics),
+            (Format::Lrc, _) => Lyrics::Lrc(self.lyrics),
+            (Format::Plain, _) => Lyrics::Plain(self.lyrics),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    Ttml,
+    Lrc,
+    Plain,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SyncType {
+    Plain,
+    LineSync,
+    RichSync,
 }

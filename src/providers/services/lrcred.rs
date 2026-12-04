@@ -1,6 +1,7 @@
 use crate::{
     config::{PluginConfig, ProviderParams},
     ext::TrackInfoExt,
+    format::lrc,
     providers::{LyricsProvider, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
@@ -12,87 +13,23 @@ const BASE_URL: &str = "https://lrc.red";
 
 const APOSTROPHES: [char; 6] = ['\'', '\u{2018}', '\u{2019}', '\u{02BC}', '`', '\u{00B4}'];
 
-#[derive(Debug, Deserialize)]
-struct SearchResponse {
-    #[serde(default)]
-    hits: Vec<Hit>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Hit {
-    isrc: String,
-    #[serde(default)]
-    artist: String,
-    #[serde(default)]
-    album: Option<String>,
-    duration: Option<f32>,
-}
-
 pub struct LrcRed;
 
 impl LrcRed {
     pub fn create(_: &ProviderParams) -> Box<dyn LyricsProvider> {
         Box::new(Self)
     }
-
-    fn search(&self, track: &TrackInfo) -> ProviderResult<Vec<Hit>> {
-        let query = match track.first_artist() {
-            Some(artist) => format!("{} {}", artist, track.clean_title()),
-            None => track.clean_title(),
-        }
-        // Search misses words with an apostrophe inside, like "don't".
-        .replace(APOSTROPHES, "");
-
-        // Search returns nothing when the query contains the standalone word "with"
-        // (e.g. "U2 With Or Without You").
-        // See https://github.com/J0R6IT0/navidrome-lyrics-plugin/issues/56
-        let query = query
-            .split_whitespace()
-            .filter(|word| !word.eq_ignore_ascii_case("with"))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let response = Http::get(format!("{BASE_URL}/search.json"))
-            .param("q", query)
-            .send()?;
-
-        match response.status {
-            200 => response.json::<SearchResponse>("search").map(|r| r.hits),
-            404 => Ok(Vec::new()),
-            _ => Err(response.error("the search endpoint")),
-        }
-    }
-
-    fn fetch_file(&self, isrc: &str, cfg: &PluginConfig) -> ProviderResult<Option<Lyrics>> {
-        for kind in &cfg.lyrics_type_priority {
-            let (extension, wrap): (&str, fn(String) -> Lyrics) = match kind {
-                LyricsKind::Ttml => ("ttml", Lyrics::Ttml),
-                LyricsKind::Lyricsfile => ("lyricsfile.yaml", Lyrics::Lyricsfile),
-                LyricsKind::Lrc => ("lrc", Lyrics::Lrc),
-                _ => continue,
-            };
-
-            let response = Http::get(format!("{BASE_URL}/s/{isrc}.{extension}")).send()?;
-
-            match response.status {
-                200 => {
-                    let text = response.text();
-                    if !text.trim().is_empty() {
-                        return Ok(Some(wrap(text.into_owned())));
-                    }
-                }
-                404 => {}
-                _ => return Err(response.error("the lyrics file")),
-            }
-        }
-
-        Ok(None)
-    }
 }
 
 impl LyricsProvider for LrcRed {
     fn supported_kinds(&self) -> &'static [LyricsKind] {
-        &[LyricsKind::Ttml, LyricsKind::Lyricsfile, LyricsKind::Lrc]
+        &[
+            LyricsKind::Ttml,
+            LyricsKind::Elrc,
+            LyricsKind::Lyricsfile,
+            LyricsKind::Lrc,
+            LyricsKind::Plain,
+        ]
     }
 
     fn fetch_lyrics(
@@ -101,37 +38,132 @@ impl LyricsProvider for LrcRed {
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
         if let Some(isrc) = track.isrc()
-            && let Some(lyrics) = self.fetch_file(isrc, cfg)?.map(Into::into)
+            && fetch_song(isrc)?.is_some_and(|song| song.matches_duration(track, cfg))
+            && let Some(lyrics) = fetch_preferred_lyrics(isrc, cfg)?
         {
-            return Ok(Some(lyrics));
+            return Ok(Some(lyrics.into()));
         }
-        match self
-            .search(track)?
+
+        let Some(song) = search(track)?
             .into_iter()
-            .find(|hit| matches(track, cfg, hit))
-        {
-            Some(hit) => Ok(self.fetch_file(&hit.isrc, cfg)?.map(Into::into)),
-            None => Ok(None),
+            .find(|song| song.matches(track, cfg))
+        else {
+            return Ok(None);
+        };
+        Ok(fetch_preferred_lyrics(&song.isrc, cfg)?.map(Into::into))
+    }
+}
+
+fn fetch_song(isrc: &str) -> ProviderResult<Option<Song>> {
+    let response = Http::get(format!("{BASE_URL}/s/{isrc}.json")).send()?;
+
+    match response.status {
+        200 => response.json("song").map(Some),
+        404 => Ok(None),
+        _ => Err(response.error("the song endpoint")),
+    }
+}
+
+fn search(track: &TrackInfo) -> ProviderResult<Vec<Song>> {
+    let response = Http::get(format!("{BASE_URL}/search.json"))
+        .param("q", search_query(track))
+        .send()?;
+
+    match response.status {
+        200 => response.json::<SearchResponse>("search").map(|r| r.hits),
+        _ => Err(response.error("the search endpoint")),
+    }
+}
+
+fn search_query(track: &TrackInfo) -> String {
+    let title = track.clean_title();
+
+    track
+        .first_artist()
+        .into_iter()
+        .chain([title.as_str()])
+        .flat_map(str::split_whitespace)
+        // The search misses words with an apostrophe inside, like "don't",
+        .map(|word| word.replace(APOSTROPHES, ""))
+        // and finds nothing at all when the query has the word "with" (#56).
+        .filter(|word| !word.is_empty() && !word.eq_ignore_ascii_case("with"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fetch_preferred_lyrics(isrc: &str, cfg: &PluginConfig) -> ProviderResult<Option<Lyrics>> {
+    let mut lrc = None;
+
+    for &kind in &cfg.lyrics_type_priority {
+        let lyrics = match kind {
+            LyricsKind::Ttml => Some(Lyrics::Ttml(fetch_file(isrc, "ttml")?)),
+            LyricsKind::Lyricsfile => {
+                Some(Lyrics::Lyricsfile(fetch_file(isrc, "lyricsfile.yaml")?))
+            }
+            LyricsKind::Elrc | LyricsKind::Lrc | LyricsKind::Plain => {
+                if lrc.is_none() {
+                    lrc = Some(fetch_file(isrc, "lrc")?);
+                }
+                lrc.as_deref().and_then(|text| lrc_file_as(kind, text))
+            }
+            LyricsKind::Srt | LyricsKind::Instrumental => None,
+        };
+
+        if lyrics.is_some() {
+            return Ok(lyrics);
         }
     }
+
+    Ok(None)
 }
 
-fn matches(track: &TrackInfo, cfg: &PluginConfig, hit: &Hit) -> bool {
-    hit.duration.is_some_and(|d| {
-        Duration::try_from_secs_f32(d)
-            .is_ok_and(|d| track.matches_duration(d, cfg.duration_tolerance))
-    }) && artist_matches(track, &hit.artist)
-        && (!cfg.require_album_match || track.matches_album(hit.album.as_deref().unwrap_or("")))
+fn fetch_file(isrc: &str, extension: &str) -> ProviderResult<String> {
+    let response = Http::get(format!("{BASE_URL}/s/{isrc}.{extension}")).send()?;
+
+    match response.status {
+        200 => Ok(response.text().into_owned()),
+        _ => Err(response.error("the lyrics file")),
+    }
 }
 
-fn artist_matches(track: &TrackInfo, artist: &str) -> bool {
-    if !track.has_artist() {
-        return true;
+/// The `.lrc` file can hold ELRC, LRC and plain lyrics.
+fn lrc_file_as(kind: LyricsKind, text: &str) -> Option<Lyrics> {
+    let line_synced = lrc::strip_word_tags(text);
+
+    match kind {
+        LyricsKind::Elrc if line_synced != text => Some(Lyrics::Elrc(text.to_owned())),
+        LyricsKind::Lrc if lrc::is_synced(text) => Some(Lyrics::Lrc(line_synced.into_owned())),
+        LyricsKind::Plain if !lrc::is_synced(text) => {
+            Some(Lyrics::Plain(lrc::sanitize(text).trim().to_owned()))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    hits: Vec<Song>,
+}
+
+#[derive(Deserialize)]
+struct Song {
+    isrc: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f32,
+}
+
+impl Song {
+    fn matches(&self, track: &TrackInfo, cfg: &PluginConfig) -> bool {
+        self.matches_duration(track, cfg)
+            && track.matches_title(&self.title)
+            && track.matches_artist(&self.artist)
+            && (!cfg.require_album_match || track.matches_album(&self.album))
     }
 
-    let artist = artist.to_lowercase();
-    track.artists.iter().any(|a| {
-        let name = a.name.trim().to_lowercase();
-        !name.is_empty() && (artist.contains(&name) || name.contains(&artist))
-    })
+    fn matches_duration(&self, track: &TrackInfo, cfg: &PluginConfig) -> bool {
+        Duration::try_from_secs_f32(self.duration)
+            .is_ok_and(|duration| track.matches_duration(duration, cfg.duration_tolerance))
+    }
 }

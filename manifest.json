@@ -141,11 +141,6 @@
                 "title": "Media user token",
                 "description": "The media-user-token of an Apple Music subscriber, required to access lyrics."
               },
-              "storefront": {
-                "type": "string",
-                "title": "Storefront",
-                "description": "Optional. Storefront code (e.g. us, gb, es). Auto-detected from the account when left empty. Only include it if the auto-detection is not working correctly."
-              },
               "translationLanguage": {
                 "type": "string",
                 "title": "Include translation (availability varies by song)",
@@ -480,7 +475,7 @@
                         "condition": {
                           "scope": "#/properties/provider",
                           "schema": {
-                            "enum": ["lrclib", "lyrics.ovh", "lrcmux"]
+                            "enum": ["lrclib", "lyrics.ovh", "lrcmux", "unison"]
                           }
                         }
                       }
@@ -520,19 +515,6 @@
                     {
                       "type": "Control",
                       "scope": "#/properties/mediaUserToken",
-                      "rule": {
-                        "effect": "SHOW",
-                        "condition": {
-                          "scope": "#/properties/provider",
-                          "schema": {
-                            "const": "applemusic"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "type": "Control",
-                      "scope": "#/properties/storefront",
                       "rule": {
                         "effect": "SHOW",
                         "condition": {

@@ -30,6 +30,7 @@ pub struct AppleMusic {
     media_user_token: Option<String>,
     translation_language: Option<String>,
     romanization_script: Option<String>,
+    skip_machine_translations: bool,
 }
 
 impl AppleMusic {
@@ -38,6 +39,7 @@ impl AppleMusic {
             media_user_token: params.get("mediaUserToken").map(str::to_string),
             translation_language: params.choice("translationLanguage"),
             romanization_script: params.choice("romanizationScript"),
+            skip_machine_translations: params.flag("skipMachineTranslations"),
         })
     }
 }
@@ -48,12 +50,15 @@ impl LyricsProvider for AppleMusic {
     }
 
     fn log_params(&self) -> Vec<(&'static str, String)> {
+        let skip = self.skip_machine_translations.then(|| "true".to_string());
+
         [
-            ("translationLanguage", &self.translation_language),
-            ("romanizationScript", &self.romanization_script),
+            ("translationLanguage", self.translation_language.clone()),
+            ("romanizationScript", self.romanization_script.clone()),
+            ("skipMachineTranslations", skip),
         ]
         .into_iter()
-        .filter_map(|(key, value)| Some((key, value.clone()?)))
+        .filter_map(|(key, value)| Some((key, value?)))
         .collect()
     }
 
@@ -106,13 +111,19 @@ impl AppleMusic {
             return Ok(None);
         };
 
-        Ok(lyrics
+        let ttml = lyrics
             .data
             .into_iter()
             .next()
             .and_then(|LyricsResource { attributes }| {
                 attributes.ttml_localizations.or(attributes.ttml)
-            }))
+            });
+
+        Ok(if self.skip_machine_translations {
+            ttml.map(|ttml| drop_machine_made(&ttml))
+        } else {
+            ttml
+        })
     }
 
     fn lyrics_request(&self, storefront: &str, song_id: &str) -> Http {
@@ -132,6 +143,15 @@ impl AppleMusic {
 
         request
     }
+}
+
+fn drop_machine_made(ttml: &str) -> String {
+    Regex::new(
+        r#"(?s)<(?:translation|transliteration)\b[^>]*\bautomaticallyCreated\s*=\s*["']true["'][^>]*?(?:/>|>.*?</(?:translation|transliteration)\s*>)"#,
+    )
+    .expect("the pattern is valid")
+    .replace_all(ttml, "")
+    .into_owned()
 }
 
 fn find_song(
@@ -375,6 +395,7 @@ mod tests {
             media_user_token: None,
             translation_language: translation_language.map(str::to_string),
             romanization_script: romanization_script.map(str::to_string),
+            skip_machine_translations: false,
         };
         let url = provider.lyrics_request(storefront, "123").url();
 

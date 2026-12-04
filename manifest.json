@@ -170,6 +170,11 @@
                   { "const": "und-Kana", "title": "Katakana" }
                 ]
               },
+              "skipMachineTranslations": {
+                "type": "boolean",
+                "title": "Skip machine-made translations and transliterations",
+                "default": false
+              },
               "includeChineseTranslation": {
                 "type": "boolean",
                 "title": "Include chinese translation (returned as TTML)",
@@ -556,6 +561,19 @@
                           }
                         }
                       ]
+                    },
+                    {
+                      "type": "Control",
+                      "scope": "#/properties/skipMachineTranslations",
+                      "rule": {
+                        "effect": "SHOW",
+                        "condition": {
+                          "scope": "#/properties/provider",
+                          "schema": {
+                            "const": "applemusic"
+                          }
+                        }
+                      }
                     },
                     {
                       "type": "Control",

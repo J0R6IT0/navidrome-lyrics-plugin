@@ -5,96 +5,17 @@ use crate::{
     types::{Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
-use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use std::collections::HashSet;
 
 const BASE_URL: &str = "https://stixoi.info";
-
 const MAX_PROBE: usize = 8;
-
-#[derive(Debug, Default, Deserialize, PartialEq)]
-struct SongPage {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    lyrics: String,
-    #[serde(default)]
-    singers: Vec<String>,
-    #[serde(default)]
-    composers: Vec<String>,
-    #[serde(default)]
-    lyricists: Vec<String>,
-}
-
-impl SongPage {
-    fn credits(&self) -> Vec<&str> {
-        self.singers
-            .iter()
-            .chain(&self.composers)
-            .chain(&self.lyricists)
-            .map(String::as_str)
-            .collect()
-    }
-}
 
 pub struct Stixoi;
 
 impl Stixoi {
-    pub fn create(_params: &ProviderParams) -> Box<dyn LyricsProvider> {
+    pub fn create(_: &ProviderParams) -> Box<dyn LyricsProvider> {
         Box::new(Self)
-    }
-
-    fn find_lyrics(
-        &self,
-        query: &str,
-        title: &str,
-        artist: &str,
-    ) -> ProviderResult<Option<String>> {
-        let candidate_ids = self.search(query)?;
-
-        for id in candidate_ids.iter().take(MAX_PROBE) {
-            let Some(song) = self.get(id)? else {
-                continue;
-            };
-
-            if song.lyrics.trim().is_empty() || !title_equal(title, &song.title) {
-                continue;
-            }
-
-            if artist_matches(artist, &song.credits()) {
-                return Ok(Some(song.lyrics));
-            }
-        }
-
-        Ok(None)
-    }
-
-    fn search(&self, query: &str) -> ProviderResult<Vec<String>> {
-        let response = Http::get(format!("{BASE_URL}/search"))
-            .browser()
-            .header("RSC", "1")
-            .param("q", query)
-            .param("scope", "songs")
-            .send()?;
-
-        match response.status {
-            200 => extract_song_ids(&response.text()),
-            _ => Err(response.error("the search")),
-        }
-    }
-
-    fn get(&self, id: &str) -> ProviderResult<Option<SongPage>> {
-        let response = Http::get(format!("{BASE_URL}/songs/{id}"))
-            .browser()
-            .header("RSC", "1")
-            .send()?;
-
-        match response.status {
-            200 => parse_song_page(&response.text(), id),
-            404 => Ok(None),
-            _ => Err(response.error("the song page")),
-        }
     }
 }
 
@@ -106,143 +27,193 @@ impl LyricsProvider for Stixoi {
     fn fetch_lyrics(
         &self,
         track: &TrackInfo,
-        _cfg: &PluginConfig,
+        cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
+        let Some(artist) = track.first_artist() else {
+            return Err(ProviderError::other("track has no artist"));
+        };
+
         let title = track.clean_title();
         if title.is_empty() {
             return Ok(None);
         }
 
-        let artist = track.first_artist().unwrap_or_default();
+        let candidates = search(&format!("{title} {artist}"))?
+            .into_iter()
+            .filter(|result| titles_match(&title, &result.title))
+            .take(MAX_PROBE);
 
-        let combined = if artist.is_empty() {
-            title.clone()
-        } else {
-            format!("{title} {artist}")
-        };
-
-        if let Some(lyrics) = self.find_lyrics(&combined, &title, artist)? {
-            return Ok(Some(Lyrics::Plain(lyrics).into()));
-        }
-
-        if combined != title
-            && let Some(lyrics) = self.find_lyrics(&title, &title, artist)?
-        {
-            return Ok(Some(Lyrics::Plain(lyrics).into()));
+        for candidate in candidates {
+            let Some(song) = fetch_song(&candidate.id)? else {
+                continue;
+            };
+            if song.matches(track, cfg) {
+                return Ok(Some(Lyrics::Plain(song.lyrics).into()));
+            }
         }
 
         Ok(None)
     }
 }
 
-fn extract_song_ids(body: &str) -> ProviderResult<Vec<String>> {
-    let song_link_re = Regex::new(r#""href":"/songs/(\d+)""#)
-        .map_err(|e| ProviderError::other(format!("invalid song link regex: {e}")))?;
+fn search(query: &str) -> ProviderResult<Vec<SearchResult>> {
+    let response = Http::get(format!("{BASE_URL}/search"))
+        .browser()
+        .header("RSC", "1")
+        .param("q", query)
+        .param("scope", "songs")
+        .send()?;
 
-    let mut ids = Vec::new();
-    for cap in song_link_re.captures_iter(body) {
-        if let Some(m) = cap.get(1) {
-            let id = m.as_str().to_string();
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
+    match response.status {
+        200 => Ok(parse_search_results(&response.text())),
+        _ => Err(response.error("the search")),
     }
-
-    Ok(ids)
 }
 
-fn parse_song_page(body: &str, id: &str) -> ProviderResult<Option<SongPage>> {
-    let anchor = format!(r#""song":{{"id":{id}"#);
-    let Some(song_json) = extract_json_object(body, &anchor) else {
+/// Unknown ids still get 200, without the song.
+fn fetch_song(id: &str) -> ProviderResult<Option<Song>> {
+    let response = Http::get(format!("{BASE_URL}/songs/{id}"))
+        .browser()
+        .header("RSC", "1")
+        .send()?;
+
+    match response.status {
+        200 => parse_song(&response.text(), id),
+        _ => Err(response.error("the song page")),
+    }
+}
+
+struct SearchResult {
+    id: String,
+    title: String,
+}
+
+/// A piece of a search result title, split around the highlighted words:
+/// `["$","mark","0",{"children":"Θα"}]`.
+#[derive(Deserialize)]
+struct TitleFragment(IgnoredAny, IgnoredAny, IgnoredAny, Text);
+
+#[derive(Deserialize)]
+struct Text {
+    children: String,
+}
+
+fn parse_search_results(body: &str) -> Vec<SearchResult> {
+    const TITLE: &str = r#""className":"font-medium","children":"#;
+
+    body.split(r#""href":"/songs/"#)
+        .skip(1)
+        .filter_map(|result| {
+            let (id, rest) = result.split_once('"')?;
+            let title = &rest[rest.find(TITLE)? + TITLE.len()..];
+            let fragments: Vec<TitleFragment> =
+                deserialize_prefix(follow_row_reference(body, title)?).ok()?;
+
+            Some(SearchResult {
+                id: id.to_string(),
+                title: fragments.into_iter().map(|f| f.3.children).collect(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct Song {
+    lyrics: String,
+    singers: Vec<String>,
+    composers: Vec<String>,
+    lyricists: Vec<String>,
+    albums: Vec<String>,
+}
+
+impl Song {
+    fn matches(&self, track: &TrackInfo, cfg: &PluginConfig) -> bool {
+        !self.lyrics.trim().is_empty()
+            && track
+                .first_artist()
+                .is_some_and(|artist| self.credits(artist))
+            && (!cfg.require_album_match || self.albums.iter().any(|a| track.matches_album(a)))
+    }
+
+    fn credits(&self, artist: &str) -> bool {
+        let artist = name_words(artist);
+        !artist.is_empty()
+            && self
+                .singers
+                .iter()
+                .chain(&self.composers)
+                .chain(&self.lyricists)
+                .any(|name| artist.is_subset(&name_words(name)))
+    }
+}
+
+fn parse_song(body: &str, id: &str) -> ProviderResult<Option<Song>> {
+    const KEY: &str = r#""song":"#;
+
+    let Some(start) = body.find(&format!(r#"{KEY}{{"id":{id},"#)) else {
         return Ok(None);
     };
 
-    let mut song: SongPage = serde_json::from_str(song_json)
-        .map_err(|e| ProviderError::other(format!("failed to parse the song payload: {e}")))?;
+    let mut song: Song = deserialize_prefix(&body[start + KEY.len()..])
+        .map_err(|e| ProviderError::other(format!("failed to parse the song: {e}")))?;
 
-    if let Some(resolved) = resolve_rsc_reference(body, &song.lyrics) {
-        song.lyrics = resolved;
+    if let Some(row) = song.lyrics.strip_prefix('$') {
+        song.lyrics = text_row(body, row).unwrap_or_default();
     }
 
     Ok(Some(song))
 }
 
-fn extract_json_object<'a>(haystack: &'a str, anchor: &str) -> Option<&'a str> {
-    let start = find_object_start(haystack, anchor)?;
-    let end = find_object_end(haystack, start)?;
-    Some(&haystack[start..end])
+/// Deserializes the JSON value at the start of `json`, ignoring whatever follows it.
+fn deserialize_prefix<'a, T: Deserialize<'a>>(json: &'a str) -> serde_json::Result<T> {
+    T::deserialize(&mut serde_json::Deserializer::from_str(json))
 }
 
-fn find_object_start(haystack: &str, anchor: &str) -> Option<usize> {
-    let anchor_pos = haystack.find(anchor)?;
-    let brace_offset = haystack[anchor_pos..].find('{')?;
-    Some(anchor_pos + brace_offset)
+fn rsc_row<'a>(body: &'a str, id: &str) -> Option<&'a str> {
+    let header = format!("\n{id}:");
+    body.find(&header)
+        .map(|start| &body[start + header.len()..])
 }
 
-fn find_object_end(haystack: &str, start: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (offset, &byte) in haystack.as_bytes()[start..].iter().enumerate() {
-        if in_string {
-            match byte {
-                b'\\' if !escaped => escaped = true,
-                b'"' if !escaped => in_string = false,
-                _ => escaped = false,
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(start + offset + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    None
-}
-
-fn resolve_rsc_reference(body: &str, value: &str) -> Option<String> {
-    let chunk_id = value.strip_prefix('$')?;
-    if chunk_id.is_empty() || !chunk_id.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-
-    let marker = format!("{chunk_id}:T");
-    let marker_pos = find_line_start(body, &marker)?;
-    let after_marker = &body[marker_pos + marker.len()..];
-    let comma = after_marker.find(',')?;
-    let hexlen = usize::from_str_radix(&after_marker[..comma], 16).ok()?;
-
-    let text_start = marker_pos + marker.len() + comma + 1;
-    let text_bytes = body.as_bytes().get(text_start..)?;
-    let chunk = text_bytes.get(..hexlen)?;
-    String::from_utf8(chunk.to_vec()).ok()
-}
-
-/// Finds `marker` only where it starts a line, to avoid matching
-/// unrelated content.
-fn find_line_start(haystack: &str, marker: &str) -> Option<usize> {
-    let mut search_from = 0;
-    loop {
-        let idx = haystack[search_from..].find(marker)? + search_from;
-        if idx == 0 || haystack.as_bytes()[idx - 1] == b'\n' {
-            return Some(idx);
-        }
-        search_from = idx + 1;
+fn follow_row_reference<'a>(body: &'a str, json: &'a str) -> Option<&'a str> {
+    match json.strip_prefix(r#""$L"#) {
+        Some(reference) => rsc_row(body, reference.split_once('"')?.0),
+        None => Some(json),
     }
 }
 
-fn fold(c: char) -> char {
+fn text_row(body: &str, id: &str) -> Option<String> {
+    let row = rsc_row(body, id)?.strip_prefix('T')?;
+    let (len, text) = row.split_once(',')?;
+    let len = usize::from_str_radix(len, 16).ok()?;
+    text.get(..len).map(str::to_string)
+}
+
+fn titles_match(mine: &str, theirs: &str) -> bool {
+    let mine = title_key(mine);
+    !mine.is_empty() && mine == title_key(theirs)
+}
+
+fn title_key(title: &str) -> String {
+    folded(title).filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Collapses doubled letters so spelling variants like "Νατάσσα" and "Νατάσα" match.
+fn name_words(name: &str) -> HashSet<String> {
+    folded(name)
+        .collect::<String>()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(collapse_doubled_letters)
+        .collect()
+}
+
+fn folded(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase).map(base_letter)
+}
+
+fn base_letter(c: char) -> char {
     match c {
         'ά' => 'α',
         'έ' => 'ε',
@@ -264,268 +235,240 @@ fn fold(c: char) -> char {
     }
 }
 
-fn normalize(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(fold)
-        .filter(|c| c.is_alphanumeric())
-        .collect()
-}
-
-fn tokens(s: &str) -> Vec<String> {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(fold)
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .map(collapse_doubles)
-        .collect()
-}
-
-fn collapse_doubles(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut last = None;
-
-    for c in s.chars() {
-        if Some(c) != last {
+fn collapse_doubled_letters(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if !out.ends_with(c) {
             out.push(c);
         }
-        last = Some(c);
     }
-
     out
-}
-
-fn title_equal(a: &str, b: &str) -> bool {
-    let a = normalize(a);
-    !a.is_empty() && a == normalize(b)
-}
-
-fn artist_matches(artist: &str, credits: &[&str]) -> bool {
-    let want = tokens(artist);
-    if want.is_empty() {
-        return false;
-    }
-
-    credits.iter().any(|name| {
-        let have: HashSet<String> = tokens(name).into_iter().collect();
-        want.iter().all(|t| have.contains(t))
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nd_pdk::types::ArtistRef;
+
+    fn track(text: &str) -> TrackInfo {
+        let [title, artist, album] = fields(text);
+        TrackInfo {
+            title,
+            album,
+            artists: vec![ArtistRef {
+                name: artist,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn song(text: &str) -> (String, Song) {
+        let [title, credit, album] = fields(text);
+        let song = Song {
+            lyrics: "Στίχοι".to_string(),
+            singers: vec![credit],
+            albums: Some(album).filter(|a| !a.is_empty()).into_iter().collect(),
+            ..Song::default()
+        };
+        (title, song)
+    }
+
+    fn fields(text: &str) -> [String; 3] {
+        let mut fields = text.split(" / ").map(str::to_string);
+        std::array::from_fn(|_| fields.next().unwrap_or_default())
+    }
 
     #[track_caller]
-    fn check_artist_matches(artist: &str, credits: &[&str], expected: bool) {
-        assert_eq!(
-            artist_matches(artist, credits),
-            expected,
-            "{artist:?} against {credits:?}"
+    fn check_match(track: &str, song: &str, expected: bool) {
+        check_match_with(&PluginConfig::default(), track, song, expected);
+    }
+
+    #[track_caller]
+    fn check_match_with(cfg: &PluginConfig, track_text: &str, song_text: &str, expected: bool) {
+        let track = track(track_text);
+        let (title, song) = song(song_text);
+        let actual = titles_match(&track.clean_title(), &title) && song.matches(&track, cfg);
+        assert_eq!(actual, expected, "{track_text:?} against {song_text:?}");
+    }
+
+    #[test]
+    fn titles_ignore_case_accents_and_punctuation() {
+        check_match(
+            "Θα 'ρθείς σαν ΧΑΡΑΥΓΉ (Live) / Νάντια Κωνσταντοπούλου",
+            "θα ρθεις σαν χαραυγη / Κωνσταντοπούλου Νάντια",
+            true,
+        );
+        check_match(
+            "Ταξίδι / Αλκίνοος Ιωαννίδης",
+            "Ταξίδια / Ιωαννίδης Αλκίνοος",
+            false,
         );
     }
 
     #[test]
-    fn an_artist_matches_regardless_of_word_order() {
-        check_artist_matches("Δήμητρα Γαλάνη", &["Γαλάνη Δήμητρα"], true);
+    fn artists_ignore_word_order() {
+        check_match("Ναι / Δήμητρα Γαλάνη", "Ναι / Γαλάνη Δήμητρα", true);
     }
 
     #[test]
-    fn a_doubled_consonant_spelling_variant_still_matches() {
-        check_artist_matches("Νατάσσα Μποφίλιου", &["Μποφίλιου Νατάσα"], true);
+    fn artists_tolerate_spelling_variants() {
+        check_match("Ναι / Νατάσσα Μποφίλιου", "Ναι / Μποφίλιου Νατάσα", true);
+        check_match("Ναι / ΧΑΡΟΥΛΑ ΑΛΕΞΙΟΥ", "Ναι / Αλεξίου Χαρούλα", true);
     }
 
     #[test]
-    fn an_unrelated_artist_does_not_match() {
-        check_artist_matches("Νατάσσα Μποφίλιου", &["Ρουβάς Σάκης"], false);
+    fn artists_must_be_credited_in_full() {
+        check_match("Ναι / Μποφίλιου", "Ναι / Μποφίλιου Νατάσα", true);
+        check_match("Ναι / Γιάννης Πάριος", "Ναι / Πάριος", false);
+        check_match("Ναι / Νατάσσα Μποφίλιου", "Ναι / Ρουβάς Σάκης", false);
+        check_match("Ναι / Haris Alexiou", "Ναι / Αλεξίου Χαρούλα", false);
+        check_match("Ναι / !!!", "Ναι / Αλεξίου Χαρούλα", false);
+    }
+
+    #[test]
+    fn composers_and_lyricists_are_credits_too() {
+        let track = track("Ναι / Μίκης Θεοδωράκης");
+        let credit = || vec!["Θεοδωράκης Μίκης".to_string()];
+        let lyrics = "Στίχοι".to_string();
+
+        for song in [
+            Song {
+                lyrics: lyrics.clone(),
+                composers: credit(),
+                ..Song::default()
+            },
+            Song {
+                lyrics,
+                lyricists: credit(),
+                ..Song::default()
+            },
+        ] {
+            assert!(song.matches(&track, &PluginConfig::default()), "{song:?}");
+        }
+    }
+
+    #[test]
+    fn albums_must_match_when_required() {
+        let cfg = PluginConfig {
+            require_album_match: true,
+            ..PluginConfig::default()
+        };
+        let track = "Ναι / Χαρούλα Αλεξίου / Μια θάλασσα μικρή";
+        check_match_with(
+            &cfg,
+            track,
+            "Ναι / Αλεξίου Χαρούλα / Μια θάλασσα μικρή (1982)",
+            true,
+        );
+        check_match_with(
+            &cfg,
+            track,
+            "Ναι / Αλεξίου Χαρούλα / Ανθολόγιο (2004)",
+            false,
+        );
+        check_match_with(&cfg, track, "Ναι / Αλεξίου Χαρούλα", false);
+    }
+
+    #[test]
+    fn blank_lyrics_do_not_match() {
+        let (_, song) = song("Ναι / Αλεξίου Χαρούλα");
+        let song = Song {
+            lyrics: " \n".to_string(),
+            ..song
+        };
+        let track = track("Ναι / Χαρούλα Αλεξίου");
+        assert!(!song.matches(&track, &PluginConfig::default()));
     }
 
     #[track_caller]
-    fn check_song_ids(body: &str, expected: &[&str]) {
-        let actual = extract_song_ids(body).unwrap();
-        let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+    fn check_search_results(body: &str, expected: &[(&str, &str)]) {
+        let actual: Vec<_> = parse_search_results(body)
+            .into_iter()
+            .map(|result| (result.id, result.title))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(id, title)| (id.to_string(), title.to_string()))
+            .collect();
         assert_eq!(actual, expected);
     }
 
     #[test]
-    fn song_ids_are_extracted_from_rsc_chunk() {
-        check_song_ids(
-            r#"1:["$","a",null,{"href":"/songs/101","children":"Song A"}]
-2:["$","a",null,{"href":"/songs/202","children":"Song B"}]"#,
-            &["101", "202"],
+    fn search_results() {
+        check_search_results(
+            r#"9:["$","a",null,{"href":"/songs/abc","children":"Τραγούδια"}]
+3a:["$","ul",null,{"children":[["$","li","135756",{"className":"py-2","children":["$","$L1c",null,{"href":"/songs/135756","className":"block hover:text-[color:var(--color-accent)]","children":[["$","div",null,{"children":[["$","span",null,{"children":[["$","span",null,{"className":"font-medium","children":[["$","mark","0",{"children":"Θα"}],["$","$1","1",{"children":" '"}],["$","mark","2",{"children":"ρθείς"}]]}],["$","span",null,{"className":"ml-2 text-xs","children":["· ","Μωράκης Τάκης · Κωνσταντοπούλου Νάντια"]}]]}],null]}],null]}]}],["$","li","48740",{"className":"py-2","children":["$","$L1c",null,{"href":"/songs/48740","children":[["$","div",null,{"children":[["$","span",null,{"children":[["$","span",null,{"className":"font-medium","children":[["$","$1","0",{"children":"Θεσσαλονίκη"}]]}],false]}],["$","span",null,{"children":2003}]]}],null]}]}]]}]"#,
+            &[("135756", "Θα 'ρθείς"), ("48740", "Θεσσαλονίκη")],
         );
     }
 
     #[test]
-    fn song_ids_are_deduplicated() {
-        check_song_ids(
-            r#"{"href":"/songs/5"} ... {"href":"/songs/5"} ... {"href":"/songs/9"}"#,
-            &["5", "9"],
+    fn search_result_title_in_another_row() {
+        check_search_results(
+            r#"2f:["$","li","65577",{"children":["$","$L1c",null,{"href":"/songs/65577","children":[["$","span",null,{"className":"font-medium","children":"$L3b"}],"$L3c"]}]}]
+3b:[["$","$1","0",{"children":"Αλύπητος χρόνος"}]]"#,
+            &[("65577", "Αλύπητος χρόνος")],
         );
     }
 
-    #[test]
-    fn song_ids_ignore_unrelated_links() {
-        check_song_ids(
-            r#"{"href":"/artists/9"} {"href":"/songs/42"} {"href":"/about"}"#,
-            &["42"],
-        );
+    #[track_caller]
+    fn check_song(body: &str, id: &str, expected: Option<Song>) {
+        assert_eq!(parse_song(body, id).unwrap(), expected);
     }
 
     #[test]
-    fn song_ids_empty_for_no_results() {
-        check_song_ids(r#"1:{"results":[],"count":0}"#, &[]);
-    }
-
-    #[track_caller]
-    fn check_parsed_song(body: &str, id: &str, expected: SongPage) {
-        assert_eq!(parse_song_page(body, id).unwrap(), Some(expected));
-    }
-
-    #[track_caller]
-    fn check_song_not_found(body: &str, id: &str) {
-        assert_eq!(parse_song_page(body, id).unwrap(), None);
-    }
-
-    #[track_caller]
-    fn check_song_parse_fails(body: &str, id: &str) {
-        assert!(parse_song_page(body, id).is_err());
-    }
-
-    #[test]
-    fn parses_a_full_song_out_of_a_realistic_page_body() {
-        let body = r#"1:["$","div",null,{"count":1,"song":{"id":777,"title":"Ένα Τραγούδι","lyrics":"Πρώτη γραμμή\nΔεύτερη γραμμή","singers":["Χάρις Αλεξίου"],"composers":["Μάνος Χατζιδάκις"],"lyricists":["Νίκος Γκάτσος"]}}]"#;
-
-        check_parsed_song(
-            body,
+    fn song_fields() {
+        check_song(
+            r#"1:["$","div",null,{"count":1,"song":{"id":777,"title":"Τραγούδι","lyrics":"Πρώτη γραμμή\nΔεύτερη γραμμή","lyricists":["Γκάτσος Νίκος"],"composers":["Χατζιδάκις Μάνος"],"singers":["Αλεξίου Χαρούλα"],"albums":["Δίσκος (1987)"],"versions":[{"versionNumber":1,"youtubeId":null}]},"signedIn":false}]"#,
             "777",
-            SongPage {
-                title: "Ένα Τραγούδι".to_string(),
+            Some(Song {
                 lyrics: "Πρώτη γραμμή\nΔεύτερη γραμμή".to_string(),
-                singers: vec!["Χάρις Αλεξίου".to_string()],
-                composers: vec!["Μάνος Χατζιδάκις".to_string()],
-                lyricists: vec!["Νίκος Γκάτσος".to_string()],
-            },
+                singers: vec!["Αλεξίου Χαρούλα".to_string()],
+                composers: vec!["Χατζιδάκις Μάνος".to_string()],
+                lyricists: vec!["Γκάτσος Νίκος".to_string()],
+                albums: vec!["Δίσκος (1987)".to_string()],
+            }),
+        );
+        check_song(
+            r#"{"song":{"id":42,"versions":[]}}"#,
+            "42",
+            Some(Song::default()),
         );
     }
 
     #[test]
-    fn missing_fields_default_to_empty() {
-        let body = r#"{"song":{"id":42,"unrelatedField":true}}"#;
-        check_parsed_song(body, "42", SongPage::default());
+    fn song_missing_from_page() {
+        check_song(r#"1:["$","div",null,{"count":0}]"#, "777", None);
+        check_song(r#"{"song":{"id":777,"lyrics":"Στίχοι"}}"#, "77", None);
     }
 
     #[test]
-    fn returns_none_when_the_id_is_not_present() {
-        let body = r#"1:["$","div",null,{"count":0}]"#;
-        check_song_not_found(body, "777");
-    }
-
-    #[test]
-    fn returns_none_for_a_truncated_payload() {
-        let body = r#"{"song":{"id":5,"title":"Broken"#;
-        check_song_not_found(body, "5");
-    }
-
-    #[test]
-    fn an_escaped_brace_inside_a_string_does_not_end_the_object_early() {
-        let body = r#"{"song":{"id":9,"title":"He said \"Hello}\" world","lyrics":"","singers":[],"composers":[],"lyricists":[]}}"#;
-
-        check_parsed_song(
-            body,
-            "9",
-            SongPage {
-                title: "He said \"Hello}\" world".to_string(),
-                ..SongPage::default()
-            },
-        );
-    }
-
-    #[test]
-    fn invalid_json_is_an_error() {
-        let body = r#"{"song":{"id":6,"title":"X",}}"#;
-        check_song_parse_fails(body, "6");
-    }
-
-    #[test]
-    fn lyrics_streamed_as_an_rsc_chunk_are_resolved() {
-        let body = concat!(
-            r#"1:["$","div",null,{"song":{"id":777,"title":"Title","lyrics":"$50","singers":[],"composers":[],"lyricists":[]}}]"#,
-            "\n50:Td,Line 1\nLine 2\n",
-        );
-
-        check_parsed_song(
-            body,
-            "777",
-            SongPage {
-                title: "Title".to_string(),
-                lyrics: "Line 1\nLine 2".to_string(),
-                ..SongPage::default()
-            },
-        );
+    fn malformed_song() {
+        assert!(parse_song(r#"{"song":{"id":6,"lyrics":"Στίχοι",}}"#, "6").is_err());
+        assert!(parse_song(r#"{"song":{"id":5,"lyrics":"Στί"#, "5").is_err());
     }
 
     #[track_caller]
-    fn check_resolve_rsc_reference(body: &str, value: &str, expected: Option<&str>) {
-        assert_eq!(resolve_rsc_reference(body, value).as_deref(), expected);
-    }
-
-    #[test]
-    fn an_rsc_reference_is_resolved_from_its_chunk() {
-        check_resolve_rsc_reference(
-            "50:Td,Line 1\nLine 2\ntrailer",
-            "$50",
-            Some("Line 1\nLine 2"),
+    fn check_lyrics(rows: &str, value: &str, expected: &str) {
+        let body = format!(
+            r#"0:[]{rows}
+1:{{"song":{{"id":7,"lyrics":"{value}"}}}}"#
         );
+        let song = parse_song(&body, "7").unwrap().unwrap();
+        assert_eq!(song.lyrics, expected, "{body:?}");
     }
 
     #[test]
-    fn an_rsc_reference_chunk_id_can_be_hex() {
-        check_resolve_rsc_reference("4f:T5,hello\ntrailer", "$4f", Some("hello"));
+    fn lyrics_in_text_row() {
+        check_lyrics("\n50:Td,Line 1\nLine 2", "$50", "Line 1\nLine 2");
+        check_lyrics("\n4f:T8,γειά", "$4f", "γειά");
     }
 
     #[test]
-    fn a_chunk_marker_is_only_matched_at_the_start_of_a_line() {
-        check_resolve_rsc_reference("x50:Td,not this one\n", "$50", None);
-    }
-
-    #[test]
-    fn a_plain_lyrics_value_is_not_treated_as_a_reference() {
-        check_resolve_rsc_reference("50:Td,Line 1\nLine 2\n", "Πρώτη γραμμή", None);
-    }
-
-    #[test]
-    fn a_missing_chunk_resolves_to_nothing() {
-        check_resolve_rsc_reference("no chunks here", "$50", None);
-    }
-
-    #[track_caller]
-    fn check_extract_json_object(haystack: &str, anchor: &str, expected: Option<&str>) {
-        assert_eq!(extract_json_object(haystack, anchor), expected);
-    }
-
-    #[test]
-    fn extract_json_object_finds_the_object_after_the_anchor() {
-        check_extract_json_object(
-            r#"prefix "song":{"id":70,"title":"A","nested":{"x":1}} suffix"#,
-            r#""song":{"id":70"#,
-            Some(r#"{"id":70,"title":"A","nested":{"x":1}}"#),
-        );
-    }
-
-    #[test]
-    fn extract_json_object_ignores_braces_inside_strings() {
-        check_extract_json_object(
-            r#""song":{"id":1,"lyrics":"a {b} \"c\" }","ok":true}"#,
-            r#""song":{"id":1"#,
-            Some(r#"{"id":1,"lyrics":"a {b} \"c\" }","ok":true}"#),
-        );
-    }
-
-    #[test]
-    fn extract_json_object_none_when_the_anchor_is_missing() {
-        check_extract_json_object("nothing here", r#""song":{"id":9"#, None);
+    fn lyrics_in_missing_text_row() {
+        check_lyrics("", "$50", "");
+        check_lyrics("\nx50:Td,Line 1\nLine 2", "$50", "");
+        check_lyrics("\n4f:T7,γειά", "$4f", "");
     }
 }

@@ -6,68 +6,24 @@ use crate::{
     types::{Lyrics, LyricsKind},
 };
 use nd_pdk::lyrics::TrackInfo;
-use regex::Regex;
-use std::{collections::HashMap, time::Duration};
+use serde::Deserialize;
+use std::{collections::BTreeMap, time::Duration};
 
-const BASE_URL: &str = "https://www.genie.co.kr";
+const SEARCH_URL: &str = "https://app.genie.co.kr/search/category/songs.json";
 const LYRICS_URL: &str = "https://dn.genie.co.kr/app/purchase/get_msl.asp";
-
 const MAX_PROBE: usize = 5;
-
-struct Candidate {
-    id: String,
-    album: String,
-}
 
 pub struct Genie;
 
 impl Genie {
-    pub fn create(_params: &ProviderParams) -> Box<dyn LyricsProvider> {
+    pub fn create(_: &ProviderParams) -> Box<dyn LyricsProvider> {
         Box::new(Self)
-    }
-
-    fn search(&self, query: &str) -> ProviderResult<Vec<Candidate>> {
-        let response = Http::get(format!("{BASE_URL}/search/searchMain"))
-            .browser()
-            .param("query", query)
-            .send()?;
-
-        match response.status {
-            200 => parse_candidates(&response.text()),
-            _ => Err(response.error("the search")),
-        }
-    }
-
-    fn duration(&self, id: &str) -> ProviderResult<Option<Duration>> {
-        let response = Http::get(format!("{BASE_URL}/detail/songInfo"))
-            .browser()
-            .param("xgnm", id)
-            .send()?;
-
-        match response.status {
-            200 => Ok(parse_duration(&response.text())),
-            _ => Err(response.error("the song detail page")),
-        }
-    }
-
-    fn lyrics(&self, id: &str) -> ProviderResult<Option<String>> {
-        let response = Http::get(LYRICS_URL)
-            .browser()
-            .param("path", "a")
-            .param("songid", id)
-            .send()?;
-
-        match response.status {
-            200 => Ok(parse_lyrics(&response.text())),
-            500 => Ok(None),
-            _ => Err(response.error("the lyrics endpoint")),
-        }
     }
 }
 
 impl LyricsProvider for Genie {
     fn supported_kinds(&self) -> &'static [LyricsKind] {
-        &[LyricsKind::Lrc]
+        &[LyricsKind::Lrc, LyricsKind::Plain]
     }
 
     fn fetch_lyrics(
@@ -75,35 +31,34 @@ impl LyricsProvider for Genie {
         track: &TrackInfo,
         cfg: &PluginConfig,
     ) -> ProviderResult<Option<ProviderLyrics>> {
-        if !track.has_artist() {
+        let Some(artist) = track.first_artist() else {
             return Err(ProviderError::other("track has no artist"));
-        }
+        };
 
         let title = track.clean_title();
         if title.is_empty() {
             return Ok(None);
         }
 
-        let artist = track.first_artist().unwrap_or_default();
-        let query = format!("{title} {artist}");
+        let songs: Vec<Song> = search(&format!("{title} {artist}"))?
+            .into_iter()
+            .filter(|song| song.matches(track, cfg))
+            .collect();
 
-        for candidate in self.search(&query)?.into_iter().take(MAX_PROBE) {
-            if cfg.require_album_match && !track.matches_album(&candidate.album) {
-                continue;
-            }
-
-            let Some(duration) = self.duration(&candidate.id)? else {
-                continue;
+        for &kind in &cfg.lyrics_type_priority {
+            let lyrics = match kind {
+                LyricsKind::Lrc => songs
+                    .iter()
+                    .take(MAX_PROBE)
+                    .find_map(|song| fetch_lrc(song.id).transpose())
+                    .transpose()?
+                    .map(Lyrics::Lrc),
+                LyricsKind::Plain => songs.iter().find_map(Song::plain_lyrics).map(Lyrics::Plain),
+                _ => None,
             };
-            if !track.matches_duration(duration, cfg.duration_tolerance) {
-                continue;
-            }
 
-            let Some(lrc) = self.lyrics(&candidate.id)? else {
-                continue;
-            };
-            if !lrc.trim().is_empty() {
-                return Ok(Some(Lyrics::Lrc(lrc).into()));
+            if lyrics.is_some() {
+                return Ok(lyrics.map(Into::into));
             }
         }
 
@@ -111,152 +66,219 @@ impl LyricsProvider for Genie {
     }
 }
 
-fn parse_candidates(body: &str) -> ProviderResult<Vec<Candidate>> {
-    let row_re = Regex::new(r#"(?s)<tr class="list"\s*songid="(\d+)">(.*?)</tr>"#)
-        .map_err(|e| ProviderError::other(format!("invalid row regex: {e}")))?;
-    let album_re = Regex::new(r#"class="albumtitle ellipsis"[^>]*>\s*([^<]+?)\s*<"#)
-        .map_err(|e| ProviderError::other(format!("invalid album regex: {e}")))?;
+fn search(query: &str) -> ProviderResult<Vec<Song>> {
+    let response = Http::get(SEARCH_URL)
+        .browser()
+        .param("query", query)
+        .send()?;
 
-    Ok(row_re
-        .captures_iter(body)
-        .filter_map(|cap| {
-            let id = cap.get(1)?.as_str().to_string();
-            let album = album_re
-                .captures(cap.get(2)?.as_str())
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
-
-            Some(Candidate { id, album })
-        })
-        .collect())
+    match response.status {
+        200 => parse_songs(&response.json("search")?),
+        _ => Err(response.error("the search")),
+    }
 }
 
-fn parse_duration(body: &str) -> Option<Duration> {
-    let re = Regex::new(r#"alt="재생시간"\s*/></span>\s*<span class="value">(\d{1,2}):(\d{2})<"#)
-        .ok()?;
-    let caps = re.captures(body)?;
-
-    let minutes: u64 = caps.get(1)?.as_str().parse().ok()?;
-    let seconds: u64 = caps.get(2)?.as_str().parse().ok()?;
-
-    Some(Duration::from_secs(minutes * 60 + seconds))
+/// Empty queries get `"searchResult": {}`.
+fn parse_songs(body: &serde_json::Value) -> ProviderResult<Vec<Song>> {
+    body.pointer("/searchResult/result/songs/items")
+        .map_or(Ok(Vec::new()), Vec::deserialize)
+        .map_err(|e| ProviderError::other(format!("failed to parse the search songs: {e}")))
 }
 
-fn parse_lyrics(body: &str) -> Option<String> {
-    let start = body.find('{')?;
-    let end = body.rfind('}')?;
+/// Unknown ids get 200 with "NOT FOUND LYRICS", malformed ones 500.
+fn fetch_lrc(id: u64) -> ProviderResult<Option<String>> {
+    let response = Http::get(LYRICS_URL)
+        .browser()
+        .param("songid", id.to_string())
+        .send()?;
 
-    let lines: HashMap<String, String> = serde_json::from_str(&body[start..=end]).ok()?;
-    if lines.is_empty() {
-        return None;
+    match response.status {
+        200 => Ok(parse_lrc(&response.text())),
+        500 => Ok(None),
+        _ => Err(response.error("the lyrics endpoint")),
+    }
+}
+
+fn parse_lrc(jsonp: &str) -> Option<String> {
+    let json = jsonp.get(jsonp.find('{')?..=jsonp.rfind('}')?)?;
+    let lines: BTreeMap<i64, String> = serde_json::from_str(json).ok()?;
+
+    let lrc = lines
+        .iter()
+        .map(|(&ms, text)| format!("[{}]{}", lrc::format_timestamp(ms), text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!lrc.is_empty()).then_some(lrc)
+}
+
+#[derive(Deserialize)]
+struct Song {
+    #[serde(rename = "song_id")]
+    id: u64,
+    #[serde(rename = "song_name")]
+    title: Name,
+    #[serde(rename = "album_name")]
+    album: Name,
+    duration: Length,
+    service_available: Services,
+    lyrics: String,
+}
+
+#[derive(Deserialize)]
+struct Name {
+    original: String,
+}
+
+#[derive(Deserialize)]
+struct Length {
+    time: u64,
+}
+
+#[derive(Deserialize)]
+struct Services {
+    lyrics_service_yn: String,
+}
+
+impl Song {
+    fn matches(&self, track: &TrackInfo, cfg: &PluginConfig) -> bool {
+        self.service_available.lyrics_service_yn == "Y"
+            && track.matches_duration(
+                Duration::from_secs(self.duration.time),
+                cfg.duration_tolerance,
+            )
+            && self.matches_title(track)
+            && (!cfg.require_album_match || track.matches_album(&self.album.original))
     }
 
-    let mut entries: Vec<(i64, String)> = lines
-        .into_iter()
-        .filter_map(|(ms, text)| ms.parse::<i64>().ok().map(|ms| (ms, text)))
-        .collect();
-    entries.sort_by_key(|(ms, _)| *ms);
+    /// Titles often hold the English name in brackets.
+    fn matches_title(&self, track: &TrackInfo) -> bool {
+        let title = &self.title.original;
+        track.matches_title(title) || track.matches_title(&title.replace(['(', ')'], " "))
+    }
 
-    Some(
-        entries
-            .into_iter()
-            .map(|(ms, text)| format!("[{}] {}", lrc::format_timestamp(ms), text))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    fn plain_lyrics(&self) -> Option<String> {
+        let lyrics = self.lyrics.replace("\r\n", "\n").replace("&nbsp;", " ");
+        let lyrics = lyrics.trim();
+        (!lyrics.is_empty()).then(|| lyrics.to_owned())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
-    #[track_caller]
-    fn check_candidates(body: &str, expected: &[&str]) {
-        let ids: Vec<String> = parse_candidates(body)
-            .unwrap()
-            .into_iter()
-            .map(|c| c.id)
-            .collect();
-        assert_eq!(ids, expected);
+    fn search_hit(fields: Value) -> Song {
+        let mut hit = json!({
+            "song_id": 1,
+            "song_name": { "original": "Born to Run" },
+            "album_name": { "original": "Born To Run" },
+            "duration": { "text": "4:31", "time": 271 },
+            "service_available": { "lyrics_service_yn": "Y" },
+            "lyrics": "",
+        });
+        if let (Some(hit), Value::Object(fields)) = (hit.as_object_mut(), fields) {
+            hit.extend(fields);
+        }
+
+        let body = json!({ "searchResult": { "result": { "songs": { "items": [hit] } } } });
+        parse_songs(&body).unwrap().remove(0)
     }
 
     #[track_caller]
-    fn check_albums(body: &str, expected: &[&str]) {
-        let albums: Vec<String> = parse_candidates(body)
-            .unwrap()
-            .into_iter()
-            .map(|c| c.album)
-            .collect();
-        assert_eq!(albums, expected);
+    fn check_match(title: &str, fields: Value, expected: bool) {
+        let track = TrackInfo {
+            title: title.to_string(),
+            album: "Born to Run".to_string(),
+            duration: 270.0,
+            ..Default::default()
+        };
+        let cfg = PluginConfig {
+            require_album_match: true,
+            ..Default::default()
+        };
+        assert_eq!(search_hit(fields).matches(&track, &cfg), expected);
     }
 
     #[track_caller]
-    fn check_duration(body: &str, expected: Option<Duration>) {
-        assert_eq!(parse_duration(body), expected);
+    fn check_plain(lyrics: &str, expected: Option<&str>) {
+        let hit = search_hit(json!({ "lyrics": lyrics }));
+        assert_eq!(hit.plain_lyrics().as_deref(), expected);
     }
 
     #[track_caller]
-    fn check_lyrics(body: &str, expected: Option<&str>) {
-        assert_eq!(parse_lyrics(body), expected.map(str::to_string));
+    fn check_lrc(jsonp: &str, expected: Option<&str>) {
+        assert_eq!(parse_lrc(jsonp).as_deref(), expected);
     }
 
     #[test]
-    fn candidates_are_parsed_from_search_rows() {
-        check_candidates(
-            r#"
-                <tr class="list"  songid="99570005">...</tr>
-                <tr class="list"  songid="12345678">...</tr>
-            "#,
-            &["99570005", "12345678"],
-        );
-        check_candidates("<html></html>", &[]);
-    }
-
-    #[test]
-    fn the_album_title_is_parsed_from_each_row() {
-        check_albums(
-            r##"
-                <tr class="list"  songid="16480934">
-                    <a href="#" class="artist ellipsis" onclick="fnViewArtist('14947246');return false;">
-                        Bruce Springsteen
-                    </a>
-                    <i class="bar">|</i>
-                    <a href="#" class="albumtitle ellipsis" onclick="fnViewAlbumLayer('15050884');return false;">
-
-
-                        Born To Run
-
-                    </a>
-                </tr>
-            "##,
-            &["Born To Run"],
+    fn matching_hits_are_accepted() {
+        check_match("Born to Run", json!({}), true);
+        check_match(
+            "JUMP",
+            json!({ "song_name": { "original": "뛰어(JUMP)" } }),
+            true,
         );
     }
 
     #[test]
-    fn a_row_without_an_album_title_gets_an_empty_string() {
-        check_albums(r#"<tr class="list"  songid="99570005">...</tr>"#, &[""]);
+    fn mismatched_hits_are_skipped() {
+        check_match("Born to Run", json!({ "duration": { "time": 300 } }), false);
+        check_match(
+            "Born to Run",
+            json!({ "song_name": { "original": "This & That" } }),
+            false,
+        );
+        check_match(
+            "Born to Run",
+            json!({ "album_name": { "original": "Live" } }),
+            false,
+        );
+        check_match(
+            "Born to Run",
+            json!({ "service_available": { "lyrics_service_yn": "N" } }),
+            false,
+        );
     }
 
     #[test]
-    fn duration_is_parsed_from_the_detail_page() {
-        check_duration(
-            r#"<li><span class="attr"><img src="//x/txt_8.png" alt="재생시간" /></span> <span class="value">03:06</span></li>"#,
-            Some(Duration::from_secs(186)),
-        );
-        check_duration("<li>no duration here</li>", None);
+    fn empty_search_has_no_hits() {
+        let songs = parse_songs(&json!({ "searchResult": {} })).unwrap();
+        assert!(songs.is_empty());
     }
 
     #[test]
-    fn lyrics_are_parsed_from_the_jsonp_wrapper() {
-        check_lyrics(
-            r#"null({"9020":"second line","1040":"first line"});"#,
-            Some("[00:01.04] first line\n[00:09.02] second line"),
+    fn plain_lyrics_are_cleaned() {
+        check_plain(
+            "In&nbsp;the day
+At night
+",
+            Some(
+                "In the day
+At night",
+            ),
         );
-        check_lyrics("null({});", None);
-        check_lyrics("<html><body>An error occurred.</body></html>", None);
-        // Instrumental/karaoke tracks answer HTTP 200 with this.
-        check_lyrics("NOT FOUND LYRICS", None);
+        check_plain(
+            "
+", None,
+        );
+    }
+
+    #[test]
+    fn lrc_is_sorted_and_trimmed() {
+        check_lrc(
+            r#"null({"9020":"second line","1040":" first line "});"#,
+            Some(
+                "[00:01.04]first line
+[00:09.02]second line",
+            ),
+        );
+    }
+
+    #[test]
+    fn missing_lrc_is_none() {
+        check_lrc("null({});", None);
+        check_lrc("NOT FOUND LYRICS", None);
+        check_lrc("}x{", None);
     }
 }

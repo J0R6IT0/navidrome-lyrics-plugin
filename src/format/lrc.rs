@@ -158,6 +158,7 @@ pub fn sanitize(lrc: &str) -> String {
     let kept: Vec<&str> = lrc
         .lines()
         .filter(|line| keep_line(line, &mut first_time_tag_seen))
+        .map(strip_break_marker)
         .collect();
 
     let mut out: Vec<&str> = Vec::with_capacity(kept.len());
@@ -259,6 +260,23 @@ fn keep_line(line: &str, first_time_tag_seen: &mut bool) -> bool {
     };
 
     !is_credit_line(lyric_text)
+}
+
+fn strip_break_marker(line: &str) -> &str {
+    let Some((Some(_), text)) = parse_line(line) else {
+        return line;
+    };
+
+    let is_marker = strip_word_tags(text)
+        .trim()
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .is_some_and(|inner| !inner.is_empty() && !inner.contains(['<', '>']));
+
+    match line.find(']') {
+        Some(end) if is_marker => &line[..=end],
+        _ => line,
+    }
 }
 
 fn is_title_header(text: &str) -> bool {
@@ -714,6 +732,22 @@ mod tests {
         }
 
         #[test]
+        fn break_markers_become_blank_lines() {
+            check_sanitize(
+                "
+                [01:48.05]You know I love you so
+                [01:57.06]<interlude DF>
+                [02:13.00]I swam across
+                [02:15.07]<i>for you</i>",
+                "
+                [01:48.05]You know I love you so
+                [01:57.06]
+                [02:13.00]I swam across
+                [02:15.07]<i>for you</i>",
+            );
+        }
+
+        #[test]
         fn trailing_blank_line_is_kept() {
             check_sanitize(
                 "
@@ -731,7 +765,7 @@ mod tests {
 
         #[test]
         fn survive_sanitizing() {
-            let line = "[00:06.00]<00:06.00>Hello <00:06.50>world";
+            let line = "[00:06.00]<00:06.00>Hello <00:06.50>world<00:07.00>";
             check_sanitize(line, line);
         }
 

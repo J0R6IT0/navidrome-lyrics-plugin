@@ -53,7 +53,7 @@ The same provider can be added multiple times with different parameters. For exa
 | KuGou                                     | elrc,lrc                       | Supports Chinese translations                                        |
 | NetEase                                   | elrc,lrc                       | Supports Chinese translations                                        |
 | QQ Music                                  | elrc,lrc                       | Supports Chinese translations                                        |
-| Genie Music                               | lrc                            | Korean service                                                       |
+| Genie Music                               | lrc,plain                      | Korean service                                                       |
 | stixoi.info                               | plain                          | Greek lyrics archive                                                 |
 
 ## Provider modes

@@ -1,6 +1,6 @@
 use crate::{
     config::{PluginConfig, ProviderParams},
-    ext::TrackInfoExt,
+    ext::{APOSTROPHES, TrackInfoExt},
     format::lrc,
     providers::{LyricsProvider, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
@@ -10,8 +10,6 @@ use serde::Deserialize;
 use std::time::Duration;
 
 const BASE_URL: &str = "https://lrc.red";
-
-const APOSTROPHES: [char; 6] = ['\'', '\u{2018}', '\u{2019}', '\u{02BC}', '`', '\u{00B4}'];
 
 pub struct LrcRed;
 
@@ -157,8 +155,7 @@ struct Song {
 impl Song {
     fn matches(&self, track: &TrackInfo, cfg: &PluginConfig) -> bool {
         self.matches_duration(track, cfg)
-            && track.matches_title(&self.title)
-            && track.matches_artist(&self.artist)
+            && track.matches_song(&self.title, &self.artist)
             && (!cfg.require_album_match || track.matches_album(&self.album))
     }
 

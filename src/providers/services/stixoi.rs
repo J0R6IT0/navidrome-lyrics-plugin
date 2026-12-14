@@ -1,6 +1,6 @@
 use crate::{
     config::{PluginConfig, ProviderParams},
-    ext::TrackInfoExt,
+    ext::{TrackInfoExt, fold},
     providers::{LyricsProvider, ProviderError, ProviderLyrics, ProviderResult, http::Http},
     types::{Lyrics, LyricsKind},
 };
@@ -196,43 +196,19 @@ fn titles_match(mine: &str, theirs: &str) -> bool {
 }
 
 fn title_key(title: &str) -> String {
-    folded(title).filter(|c| c.is_alphanumeric()).collect()
+    fold(title)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// Collapses doubled letters so spelling variants like "Νατάσσα" and "Νατάσα" match.
 fn name_words(name: &str) -> HashSet<String> {
-    folded(name)
-        .collect::<String>()
+    fold(name)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(collapse_doubled_letters)
         .collect()
-}
-
-fn folded(text: &str) -> impl Iterator<Item = char> {
-    text.chars().flat_map(char::to_lowercase).map(base_letter)
-}
-
-fn base_letter(c: char) -> char {
-    match c {
-        'ά' => 'α',
-        'έ' => 'ε',
-        'ή' => 'η',
-        'ί' | 'ϊ' | 'ΐ' => 'ι',
-        'ό' => 'ο',
-        'ύ' | 'ϋ' | 'ΰ' => 'υ',
-        'ώ' => 'ω',
-        'ς' => 'σ',
-
-        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
-        'é' | 'è' | 'ê' | 'ë' => 'e',
-        'í' | 'ì' | 'î' | 'ï' => 'i',
-        'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
-        'ú' | 'ù' | 'û' | 'ü' => 'u',
-        'ñ' => 'n',
-        'ç' => 'c',
-        other => other,
-    }
 }
 
 fn collapse_doubled_letters(word: &str) -> String {

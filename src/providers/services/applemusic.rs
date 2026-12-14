@@ -171,10 +171,7 @@ fn find_song(
     };
 
     let mut songs = session.search(storefront, &format!("{} {artist}", track.clean_title()))?;
-    songs.retain(|song| {
-        track.matches_title(&song.attributes.name)
-            && track.matches_artist(&song.attributes.artist_name)
-    });
+    songs.retain(|song| track.matches_song(&song.attributes.name, &song.attributes.artist_name));
     Ok(best_match(songs, track, cfg))
 }
 

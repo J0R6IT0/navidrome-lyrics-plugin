@@ -4,11 +4,28 @@ use nd_pdk::lyrics::TrackInfo;
 use nd_pdk::types::SongRef;
 use std::sync::OnceLock;
 use std::time::Duration;
+use unicode_normalization::char::decompose_canonical;
 
 static ISRC: OnceLock<Option<String>> = OnceLock::new();
 
 const DASHES: [char; 7] = [
     '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}',
+];
+
+pub const APOSTROPHES: [char; 6] = ['\'', '\u{2018}', '\u{2019}', '\u{02BC}', '`', '\u{00B4}'];
+
+const CREDIT_SEPARATORS: [char; 3] = [',', '&', '、'];
+
+const TRIBUTE_MARKERS: &[&str] = &[
+    "tribute",
+    "karaoke",
+    "cover",
+    "covers",
+    "performs",
+    "cast of",
+    "in the style of",
+    "made famous",
+    "originally performed",
 ];
 
 pub trait TrackInfoExt {
@@ -21,7 +38,8 @@ pub trait TrackInfoExt {
     fn matches_duration(&self, other: Duration, tolerance: Duration) -> bool;
     fn matches_album(&self, other: &str) -> bool;
     fn matches_title(&self, other: &str) -> bool;
-    fn matches_artist(&self, credits: &str) -> bool;
+    fn matches_song(&self, title: &str, credits: &str) -> bool;
+    fn title_in_other_script(&self, other: &str) -> bool;
     fn isrc(&self) -> Option<&str>;
 }
 
@@ -66,15 +84,20 @@ impl TrackInfoExt for TrackInfo {
         titles_match(&self.title, other)
     }
 
-    fn matches_artist(&self, credits: &str) -> bool {
-        let credits = artist_key(credits);
+    fn matches_song(&self, title: &str, credits: &str) -> bool {
+        let names: Vec<_> = self.artists.iter().map(|a| a.name.as_str()).collect();
 
-        !self.has_artist()
-            || !credits.is_empty()
-                && self.artists.iter().any(|artist| {
-                    let name = artist_key(&artist.name);
-                    !name.is_empty() && (credits.contains(&name) || name.contains(&credits))
-                })
+        if names.is_empty() {
+            self.matches_title(title)
+        } else if artist_credited(&names, credits) {
+            self.matches_title(title) || self.title_in_other_script(title)
+        } else {
+            written_in_other_scripts(&names, credits) && self.matches_title(title)
+        }
+    }
+
+    fn title_in_other_script(&self, other: &str) -> bool {
+        written_in_other_scripts(&[&self.clean_title()], &clean_title(other))
     }
 
     fn isrc(&self) -> Option<&str> {
@@ -147,16 +170,79 @@ fn titles_match(mine: &str, other: &str) -> bool {
 }
 
 fn title_words(title: &str) -> Option<String> {
-    let title = clean_title(title).to_lowercase().replace('&', " and ");
+    let title = fold(&clean_title(title))
+        .replace('&', " and ")
+        .replace(APOSTROPHES, "");
     let words = words(&title).collect::<Vec<_>>().join(" ");
     (!words.is_empty()).then(|| format!(" {words} "))
 }
 
 fn artist_key(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_whitespace() && !DASHES.contains(c))
-        .flat_map(char::to_lowercase)
+    fold(name)
+        .replace('&', "and")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
         .collect()
+}
+
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+
+    for c in fast2s::convert(text).chars().flat_map(char::to_lowercase) {
+        match c {
+            'ς' => out.push('σ'),
+            '\0'..='\u{58F}' | '\u{1E00}'..='\u{1FFF}' => decompose_canonical(c, |c| {
+                if !matches!(c, '\u{300}'..='\u{36F}') {
+                    out.push(c);
+                }
+            }),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_tribute(names: &[&str], credits: &str) -> bool {
+    let padded_words = |text: &str| {
+        let text = text.to_lowercase();
+        format!(" {} ", words(&text).collect::<Vec<_>>().join(" "))
+    };
+    let credits = padded_words(credits);
+    let names = padded_words(&names.join(" "));
+
+    TRIBUTE_MARKERS.iter().any(|marker| {
+        let marker = format!(" {marker} ");
+        credits.contains(&marker) && !names.contains(&marker)
+    })
+}
+
+fn artist_credited(names: &[&str], credits: &str) -> bool {
+    let key = artist_key(credits);
+    let credited_names: Vec<_> = credits.split(CREDIT_SEPARATORS).map(artist_key).collect();
+    let tribute = is_tribute(names, credits);
+
+    !key.is_empty()
+        && names.iter().any(|name| {
+            let whole = artist_key(name);
+            !whole.is_empty()
+                && (!tribute && (key.contains(&whole) || whole.contains(&key))
+                    || name
+                        .split(CREDIT_SEPARATORS)
+                        .map(artist_key)
+                        .any(|part| !part.is_empty() && credited_names.contains(&part)))
+        })
+}
+
+fn written_in_other_scripts(names: &[&str], credits: &str) -> bool {
+    let tagged: Vec<_> = names.iter().filter_map(|name| is_latin(name)).collect();
+
+    !tagged.is_empty() && is_latin(credits).is_some_and(|latin| tagged.contains(&true) != latin)
+}
+
+fn is_latin(name: &str) -> Option<bool> {
+    let mut letters = name.chars().filter(|c| c.is_alphabetic()).peekable();
+    letters.peek()?;
+    Some(letters.any(|c| matches!(c, 'A'..='Z' | 'a'..='z' | 'À'..='ɏ' | 'Ḁ'..='ỿ')))
 }
 
 pub fn track_label(id: &str, artist: &str, title: &str) -> String {
@@ -281,7 +367,7 @@ fn albums_match(mine: &str, other: &str) -> bool {
 }
 
 fn normalize_album(album: &str) -> String {
-    let album = strip_edition_brackets(&album.to_lowercase());
+    let album = strip_edition_brackets(&fold(album));
     words(&album).collect::<Vec<_>>().join(" ")
 }
 
@@ -541,6 +627,19 @@ mod tests {
     }
 
     #[test]
+    fn titles_match_ignoring_accents() {
+        check_title_match("Senorita", "Señorita", true);
+        check_title_match("Drogas y Depresion", "Drogas y Depresión", true);
+        check_title_match("Αγάπη", "ΑΓΑΠΗ", true);
+    }
+
+    #[test]
+    fn titles_match_ignoring_apostrophes() {
+        check_title_match("Dont Stop Me Now", "Don't Stop Me Now", true);
+        check_title_match("L’amour toujours", "L'amour Toujours", true);
+    }
+
+    #[test]
     fn different_titles_do_not_match() {
         check_title_match("PABLO", "Waves", false);
         check_title_match("Wish You Were Here", "The Machine Song (Demo #2)", false);
@@ -556,6 +655,7 @@ mod tests {
     #[track_caller]
     fn check_artist_match(artists: &[&str], credits: &str, expected: bool) {
         let track = TrackInfo {
+            title: "Song".to_string(),
             artists: artists
                 .iter()
                 .map(|name| ArtistRef {
@@ -566,7 +666,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            track.matches_artist(credits),
+            track.matches_song("Song", credits),
             expected,
             "{artists:?} vs {credits:?}"
         );
@@ -577,6 +677,36 @@ mod tests {
         check_artist_match(&["JAY Z"], "Jay-Z", true);
         check_artist_match(&["Ne-Yo"], "NeYo", true);
         check_artist_match(&["Bee Gees"], "bee gees", true);
+    }
+
+    #[test]
+    fn artists_match_ignoring_accents() {
+        check_artist_match(&["JAY Z"], "JAŸ-Z", true);
+        check_artist_match(&["Beyonce"], "Beyoncé", true);
+        check_artist_match(&["Νατάσα Θεοδωρίδου"], "ΝΑΤΑΣΑ ΘΕΟΔΩΡΙΔΟΥ", true);
+        check_artist_match(&["아이유"], "아이유 (IU)", true);
+    }
+
+    #[test]
+    fn artists_match_ignoring_punctuation() {
+        check_artist_match(
+            &["Siouxsie and The Banshees"],
+            "Siouxsie & The Banshees",
+            true,
+        );
+        check_artist_match(&["Why Don’t We"], "Why Don't We", true);
+        check_artist_match(&["India Arie"], "India.Arie", true);
+    }
+
+    #[test]
+    fn unsplit_tags_match_any_credited_name() {
+        check_artist_match(&["Dua Lipa & Elton John"], "Elton John, Dua Lipa", true);
+        check_artist_match(&["Earth, Wind & Fire"], "Arcade Fire", false);
+    }
+
+    #[test]
+    fn kana_voicing_marks_are_kept() {
+        check_artist_match(&["ガガ"], "カカ", false);
     }
 
     #[test]
@@ -592,6 +722,96 @@ mod tests {
     }
 
     #[test]
+    fn tribute_acts_do_not_match() {
+        check_artist_match(&["Garth Brooks"], "Garth Brooks Tribute", false);
+        check_artist_match(&["KISS"], "Kiss Cover Show", false);
+        check_artist_match(&["Pink Floyd"], "The Machine Performs Pink Floyd", false);
+        check_artist_match(
+            &["Queen"],
+            "Galileéo, Scaramouche, Killer Queen & The Cast of \"We Will Rock You\"",
+            false,
+        );
+    }
+
+    #[test]
+    fn exact_names_override_tribute_words() {
+        check_artist_match(&["U2 Tribute Band"], "U2 Tribute Band", true);
+        check_artist_match(
+            &["Antonio Banderas"],
+            "The Cast Of Journey To Bethlehem、Antonio Banderas、Joel Smallbone",
+            true,
+        );
+    }
+
+    #[test]
+    fn names_in_other_scripts_match() {
+        check_artist_match(&["米津玄師"], "Kenshi Yonezu", true);
+        check_artist_match(&["Eden Ben Zaken"], "עדן בן זקן", true);
+        check_artist_match(&["עדן בן זקן"], "Eden Ben Zaken", true);
+        check_artist_match(&["Notis Sfakianakis"], "Νότης Σφακιανάκης", true);
+    }
+
+    #[test]
+    fn names_in_one_script_must_match() {
+        check_artist_match(&["Garth Brooks"], "Country Music Ensemble", false);
+        check_artist_match(&["周杰倫"], "林俊杰", false);
+        check_artist_match(&["Official髭男dism"], "OFFICIAL HIGE DANDISM", false);
+        check_artist_match(&["米津玄師", "Kenshi Yonezu"], "Lisa", false);
+        check_artist_match(&["112"], "Diddy", false);
+    }
+
+    #[test]
+    fn chinese_names_match_across_variants() {
+        check_artist_match(&["周杰倫"], "周杰伦", true);
+        check_title_match("髮如雪", "发如雪", true);
+    }
+
+    #[track_caller]
+    fn check_song_match(mine: (&str, &str), other: (&str, &str), expected: bool) {
+        let track = TrackInfo {
+            title: mine.0.to_string(),
+            artists: vec![ArtistRef {
+                name: mine.1.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            track.matches_song(other.0, other.1),
+            expected,
+            "{mine:?} vs {other:?}"
+        );
+    }
+
+    #[test]
+    fn titles_in_other_scripts_match_the_same_artist() {
+        check_song_match(
+            ("ハッピーエンド", "back number"),
+            ("Happy End", "back number"),
+            true,
+        );
+        check_song_match(
+            ("백화요란 (Inside Out)", "RESCENE"),
+            ("Inside Out", "RESCENE"),
+            true,
+        );
+    }
+
+    #[test]
+    fn titles_in_other_scripts_need_a_named_artist() {
+        check_song_match(
+            ("꿈꾸던 어른이 되었나요?", "머무르"),
+            ("The Adult I Dreamed Of", "meomuru"),
+            false,
+        );
+        check_song_match(
+            ("Happy End", "back number"),
+            ("Blue Amber", "back number"),
+            false,
+        );
+    }
+
+    #[test]
     fn a_track_without_artists_matches_any_credits() {
         check_artist_match(&[], "Anyone", true);
     }
@@ -600,6 +820,7 @@ mod tests {
     fn albums_match_ignoring_case_and_punctuation() {
         check_album_match("Born to Run", "born to run", true);
         check_album_match("Born to Run", "Born, To Run!", true);
+        check_album_match("Motorhead", "Motörhead", true);
     }
 
     #[test]

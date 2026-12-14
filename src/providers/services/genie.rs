@@ -150,10 +150,10 @@ impl Song {
             && (!cfg.require_album_match || track.matches_album(&self.album.original))
     }
 
-    /// Titles often hold the English name in brackets.
+    /// Titles are often romanized or translated, and the search already requires the artist.
     fn matches_title(&self, track: &TrackInfo) -> bool {
         let title = &self.title.original;
-        track.matches_title(title) || track.matches_title(&title.replace(['(', ')'], " "))
+        track.matches_title(title) || track.title_in_other_script(title)
     }
 
     fn plain_lyrics(&self) -> Option<String> {
@@ -217,6 +217,11 @@ mod tests {
         check_match(
             "JUMP",
             json!({ "song_name": { "original": "뛰어(JUMP)" } }),
+            true,
+        );
+        check_match(
+            "マリーゴールド",
+            json!({ "song_name": { "original": "Marigold" } }),
             true,
         );
     }

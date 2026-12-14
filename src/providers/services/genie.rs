@@ -105,7 +105,7 @@ fn parse_lrc(jsonp: &str) -> Option<String> {
 
     let lrc = lines
         .iter()
-        .map(|(&ms, text)| format!("[{}]{}", lrc::format_timestamp(ms), text.trim()))
+        .map(|(&ms, text)| lrc::render_line(ms, text.trim()))
         .collect::<Vec<_>>()
         .join("\n");
     (!lrc.is_empty()).then_some(lrc)

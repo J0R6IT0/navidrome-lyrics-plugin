@@ -1,3 +1,4 @@
+use crate::ext::fold;
 use std::borrow::Cow;
 
 const KEEP_TAGS: &[&str] = &["offset"];
@@ -132,8 +133,8 @@ const CREDIT_FILLERS: &[&str] = &[
 ];
 
 const CREDIT_LABELS_CJK: &[&str] = &[
-    "作词", "作曲", "编曲", "制作", "监制", "录音", "混音", "母带", "出品", "翻译", "和声", "演唱",
-    "吉他", "贝斯", "键盘", "钢琴", "弦乐", "鼓",
+    "词", "曲", "制作", "监制", "录音", "混音", "母带", "出品", "译", "和声", "演唱", "歌手",
+    "歌名", "吉他", "贝斯", "键盘", "钢琴", "弦乐", "鼓",
 ];
 
 /// A leading "Artist - Title" header is only stripped when its timestamp is
@@ -207,6 +208,10 @@ pub(crate) fn time_tag_secs(line: &str) -> Option<f64> {
         Some((Some(secs), _)) => Some(secs),
         _ => None,
     }
+}
+
+pub fn render_line(line_start_ms: i64, text: &str) -> String {
+    format!("[{}]{text}", format_timestamp(line_start_ms))
 }
 
 pub fn format_timestamp(ms: i64) -> String {
@@ -303,7 +308,8 @@ fn is_credit_line(text: &str) -> bool {
         return false;
     };
 
-    if CREDIT_LABELS_CJK.iter().any(|l| label.contains(l)) {
+    let simplified = fold(label);
+    if CREDIT_LABELS_CJK.iter().any(|l| simplified.contains(l)) {
         return true;
     }
 
@@ -646,6 +652,19 @@ mod tests {
                 [00:02.000]编曲 : Queen
                 [00:06.600]He's a fairy feller",
                 "[00:06.600]He's a fairy feller",
+            );
+        }
+
+        #[test]
+        fn kugou_preamble_is_stripped() {
+            check_sanitize(
+                "
+                [00:02.48]词：あいみょん
+                [00:04.46]曲：あいみょん
+                [00:05.00]作詞：山口一郎
+                [00:06.00]中文译文：Someone
+                [00:21.20]風の強さがちょっと",
+                "[00:21.20]風の強さがちょっと",
             );
         }
 

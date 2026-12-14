@@ -122,11 +122,7 @@ pub fn to_lrc(content: &str) -> String {
 
     for line in parse_lines(content) {
         let text: String = line.words.iter().map(|w| w.text.as_str()).collect();
-        out.push(format!(
-            "[{}]{}",
-            lrc::format_timestamp(line.start_ms as i64),
-            text
-        ));
+        out.push(lrc::render_line(line.start_ms as i64, &text));
     }
 
     out.join("\n")

@@ -315,7 +315,7 @@ fn render_elrc(word_lines: &[WordLine]) -> String {
 fn render_lrc(lines: &[SyncedLine]) -> String {
     lines
         .iter()
-        .map(|line| lrc_line(line.start, &line.text))
+        .map(|line| lrc::render_line(line.start, &line.text))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -334,14 +334,10 @@ fn with_translation(
     let translation = lines
         .iter()
         .zip(starts)
-        .filter_map(|(line, start)| Some(lrc_line(start, line.translation.as_deref()?)))
+        .filter_map(|(line, start)| Some(lrc::render_line(start, line.translation.as_deref()?)))
         .collect::<Vec<_>>()
         .join("\n");
     lyrics.with_translation(translation, lang.into())
-}
-
-fn lrc_line(start_ms: i64, text: &str) -> String {
-    format!("[{}]{text}", lrc::format_timestamp(start_ms))
 }
 
 #[derive(Deserialize)]

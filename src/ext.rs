@@ -38,6 +38,7 @@ pub trait TrackInfoExt {
     fn matches_duration(&self, other: Duration, tolerance: Duration) -> bool;
     fn matches_album(&self, other: &str) -> bool;
     fn matches_title(&self, other: &str) -> bool;
+    fn matches_artist(&self, credits: &str) -> bool;
     fn matches_song(&self, title: &str, credits: &str) -> bool;
     fn title_in_other_script(&self, other: &str) -> bool;
     fn isrc(&self) -> Option<&str>;
@@ -84,8 +85,13 @@ impl TrackInfoExt for TrackInfo {
         titles_match(&self.title, other)
     }
 
+    fn matches_artist(&self, credits: &str) -> bool {
+        let names = artist_names(self);
+        artist_credited(&names, credits) || written_in_other_scripts(&names, credits)
+    }
+
     fn matches_song(&self, title: &str, credits: &str) -> bool {
-        let names: Vec<_> = self.artists.iter().map(|a| a.name.as_str()).collect();
+        let names = artist_names(self);
 
         if names.is_empty() {
             self.matches_title(title)
@@ -103,6 +109,10 @@ impl TrackInfoExt for TrackInfo {
     fn isrc(&self) -> Option<&str> {
         ISRC.get_or_init(|| lookup_isrc(self)).as_deref()
     }
+}
+
+fn artist_names(track: &TrackInfo) -> Vec<&str> {
+    track.artists.iter().map(|a| a.name.as_str()).collect()
 }
 
 fn lookup_isrc(track: &TrackInfo) -> Option<String> {

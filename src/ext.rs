@@ -28,6 +28,38 @@ const TRIBUTE_MARKERS: &[&str] = &[
     "originally performed",
 ];
 
+const RENDITION_MARKERS: &[&str] = &[
+    "instrumental",
+    "inst",
+    "karaoke",
+    "off vocal",
+    "backing track",
+    "piano version",
+    "piano ver",
+    "piano cover",
+    "cover",
+    "originally performed",
+    "in the style of",
+    "made famous",
+    "tribute",
+    "beat",
+    "music box",
+    "8 bit",
+    "カラオケ",
+    "伴奏",
+    "原唱",
+    "翻自",
+    "翻唱",
+    "原曲歌手",
+    "オリジナル歌手",
+    "オリジナルアーティスト",
+    "ピアノ",
+    "钢琴",
+    "纯音乐",
+    "オルゴール",
+    "八音盒",
+];
+
 pub trait TrackInfoExt {
     fn label(&self) -> String;
     fn has_artist(&self) -> bool;
@@ -82,7 +114,7 @@ impl TrackInfoExt for TrackInfo {
     }
 
     fn matches_title(&self, other: &str) -> bool {
-        titles_match(&self.title, other)
+        titles_match(&self.title, other) && !adds_marker(&self.title, other, RENDITION_MARKERS)
     }
 
     fn matches_artist(&self, credits: &str) -> bool {
@@ -104,6 +136,7 @@ impl TrackInfoExt for TrackInfo {
 
     fn title_in_other_script(&self, other: &str) -> bool {
         written_in_other_scripts(&[&self.clean_title()], &clean_title(other))
+            && !adds_marker(&self.title, other, RENDITION_MARKERS)
     }
 
     fn isrc(&self) -> Option<&str> {
@@ -212,24 +245,27 @@ pub fn fold(text: &str) -> String {
     out
 }
 
-fn is_tribute(names: &[&str], credits: &str) -> bool {
-    let padded_words = |text: &str| {
-        let text = text.to_lowercase();
-        format!(" {} ", words(&text).collect::<Vec<_>>().join(" "))
+fn adds_marker(mine: &str, other: &str, markers: &[&str]) -> bool {
+    let has = |text: &str| {
+        let text = fold(text);
+        let padded = format!(" {} ", words(&text).collect::<Vec<_>>().join(" "));
+        move |marker: &str| {
+            if marker.is_ascii() {
+                padded.contains(&format!(" {marker} "))
+            } else {
+                text.contains(marker)
+            }
+        }
     };
-    let credits = padded_words(credits);
-    let names = padded_words(&names.join(" "));
+    let (mine, other) = (has(mine), has(other));
 
-    TRIBUTE_MARKERS.iter().any(|marker| {
-        let marker = format!(" {marker} ");
-        credits.contains(&marker) && !names.contains(&marker)
-    })
+    markers.iter().any(|&marker| other(marker) && !mine(marker))
 }
 
 fn artist_credited(names: &[&str], credits: &str) -> bool {
     let key = artist_key(credits);
     let credited_names: Vec<_> = credits.split(CREDIT_SEPARATORS).map(artist_key).collect();
-    let tribute = is_tribute(names, credits);
+    let tribute = adds_marker(&names.join(" "), credits, TRIBUTE_MARKERS);
 
     !key.is_empty()
         && names.iter().any(|name| {
@@ -803,6 +839,44 @@ mod tests {
         check_song_match(
             ("백화요란 (Inside Out)", "RESCENE"),
             ("Inside Out", "RESCENE"),
+            true,
+        );
+    }
+
+    #[test]
+    fn renditions_do_not_match() {
+        check_song_match(
+            ("怪獣", "サカナクション"),
+            ("怪獣 (Piano Version)", "Piano Echoes"),
+            false,
+        );
+        check_song_match(
+            ("Dynamite", "防彈少年團"),
+            ("Dynamite (Instrumental)", "BTS"),
+            false,
+        );
+        check_song_match(
+            ("夜曲", "周杰倫"),
+            ("夜曲 (鋼琴版) (原唱 : 周杰倫)", "纪钧瀚"),
+            false,
+        );
+        check_song_match(
+            ("Back In Black", "AC/DC"),
+            ("Back In Black (Made Famous by AC/DC)", "AC/DC"),
+            false,
+        );
+    }
+
+    #[test]
+    fn tagged_renditions_still_match() {
+        check_song_match(
+            ("Dynamite (Instrumental)", "BTS"),
+            ("Dynamite (Instrumental)", "BTS"),
+            true,
+        );
+        check_song_match(
+            ("Beat It", "Michael Jackson"),
+            ("Beat It", "Michael Jackson"),
             true,
         );
     }
